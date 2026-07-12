@@ -29,6 +29,7 @@ from pyqtgraph.dockarea import *
 from .widgets import *
 from .audio import *
 from .udpaudio import *
+from .icomlan import IcomLANStream, ICOM_LAN_DEVICE_NAME, ICOM_LAN_SAMPLE_RATE
 from .fft import *
 from .modem import *
 from .config import *
@@ -490,13 +491,84 @@ class MainWindow(QMainWindow):
 
         w1_rotator_widget.setLayout(w1_rotator)
 
+        # Icom Network Radio (IC-9700) Settings
+        w1_icom_widget = QWidget()
+        w1_icom = QGridLayout(w1_icom_widget)
+        self.widgets["icomLANHeaderLabel"] = QLabel("<b><u>Icom Network Radio</u></b>")
+        self.widgets["icomLANNotesLabel"] = QLabel(
+            f"Used with the '{ICOM_LAN_DEVICE_NAME}'\naudio device selection."
+        )
+
+        self.widgets["icomLANHostLabel"] = QLabel("<b>Radio Address:</b>")
+        self.widgets["icomLANHostEntry"] = QLineEdit("")
+        self.widgets["icomLANHostEntry"].setToolTip(
+            "IP address or hostname of the radio, as configured in\n"\
+            "the radio's SET -> Connectors -> Network settings."
+        )
+
+        self.widgets["icomLANPortLabel"] = QLabel("<b>Control Port:</b>")
+        self.widgets["icomLANPortEntry"] = QLineEdit("50001")
+        self.widgets["icomLANPortEntry"].setMaxLength(5)
+        self.widgets["icomLANPortEntry"].setToolTip(
+            "The radio's Control Port (UDP). Default: 50001"
+        )
+
+        self.widgets["icomLANUsernameLabel"] = QLabel("<b>Username:</b>")
+        self.widgets["icomLANUsernameEntry"] = QLineEdit("")
+        self.widgets["icomLANUsernameEntry"].setToolTip(
+            "A Network User ID configured on the radio\n"\
+            "(SET -> Connectors -> Network -> Network User1/2)."
+        )
+
+        self.widgets["icomLANPasswordLabel"] = QLabel("<b>Password:</b>")
+        self.widgets["icomLANPasswordEntry"] = QLineEdit("")
+        # self.widgets["icomLANPasswordEntry"].setEchoMode(QLineEdit.EchoMode.Password)
+        self.widgets["icomLANPasswordEntry"].setToolTip(
+            "The password for the Network User.\n"\
+            "Note: This is stored in plain text in the Horus-GUI configuration."
+        )
+
+        self.widgets["icomLANOutputLabel"] = QLabel("<b>Audio Output:</b>")
+        self.widgets["icomLANOutputSelector"] = QComboBox()
+        self.widgets["icomLANOutputSelector"].addItem("AF (Demodulated Audio)")
+        self.widgets["icomLANOutputSelector"].addItem("IF (12 kHz IF)")
+        self.widgets["icomLANOutputSelector"].setToolTip(
+            "Must match the radio's SET -> Connectors -> USB (B)/LAN Output\n"\
+            "-> Output Select setting.\n"\
+            "AF: The radio streams demodulated speaker audio (set the radio to USB mode).\n"\
+            "IF: The radio streams its 12 kHz-centred IF passband, which Horus-GUI\n"\
+            "demodulates as USB. Tune the dial below the signal as usual."
+        )
+
+        w1_icom.addWidget(self.widgets["icomLANHeaderLabel"], 0, 0, 1, 2)
+        w1_icom.addWidget(self.widgets["icomLANHostLabel"], 1, 0, 1, 1)
+        w1_icom.addWidget(self.widgets["icomLANHostEntry"], 1, 1, 1, 1)
+        w1_icom.addWidget(self.widgets["icomLANPortLabel"], 2, 0, 1, 1)
+        w1_icom.addWidget(self.widgets["icomLANPortEntry"], 2, 1, 1, 1)
+        w1_icom.addWidget(self.widgets["icomLANUsernameLabel"], 3, 0, 1, 1)
+        w1_icom.addWidget(self.widgets["icomLANUsernameEntry"], 3, 1, 1, 1)
+        w1_icom.addWidget(self.widgets["icomLANPasswordLabel"], 4, 0, 1, 1)
+        w1_icom.addWidget(self.widgets["icomLANPasswordEntry"], 4, 1, 1, 1)
+        w1_icom.addWidget(self.widgets["icomLANOutputLabel"], 5, 0, 1, 1)
+        w1_icom.addWidget(self.widgets["icomLANOutputSelector"], 5, 1, 1, 1)
+        w1_icom.addWidget(self.widgets["icomLANNotesLabel"], 6, 0, 1, 2)
+        w1_icom.setRowStretch(7, 1)
+        w1_icom_widget.setLayout(w1_icom)
+
         w1_tab_widget = QTabWidget()
         w1_tab_widget.setTabPosition(QTabWidget.TabPosition.North)
         w1_tab_widget.tabBar().setExpanding(True)
         w1_tab_widget.addTab(w1_habitat_widget, "SondeHub")
         w1_tab_widget.addTab(w1_other_widget, "Other")
         w1_tab_widget.addTab(w1_rotator_widget, "Rotator")
+        w1_tab_widget.addTab(w1_icom_widget, "Radio")
         w1_tab_widget.setStyleSheet("QTabBar {font: bold 14px;}")
+
+        # The Radio tab is only shown when the Icom network audio device is
+        # selected - refer update_audio_sample_rates.
+        self.widgets["settingsTabs"] = w1_tab_widget
+        self.widgets["icomLANTab"] = w1_icom_widget
+        w1_tab_widget.setTabVisible(w1_tab_widget.indexOf(w1_icom_widget), False)
 
         # Add widgets to left column
         left_column.addWidget(w1_audio_groupbox) #, 0, 0, 1, 1)
@@ -886,6 +958,14 @@ class MainWindow(QMainWindow):
         """ Update the sample-rate dropdown when a different audio device is selected.  """
         # Pass widgets straight on to function from .audio
         populate_sample_rates(self.widgets)
+
+        # Only show the Radio settings tab when the Icom network input is selected.
+        if "settingsTabs" in self.widgets:
+            _tabs = self.widgets["settingsTabs"]
+            _tabs.setTabVisible(
+                _tabs.indexOf(self.widgets["icomLANTab"]),
+                self.widgets["audioDeviceSelector"].currentText() == ICOM_LAN_DEVICE_NAME,
+            )
 
 
     def update_modem_settings(self):
@@ -1363,12 +1443,25 @@ class MainWindow(QMainWindow):
             self.widgets['latestDecodedAgeData'].setText("No packet yet!")
             # Grab settings off widgets
             _dev_name = self.widgets["audioDeviceSelector"].currentText()
-            if _dev_name != 'UDP Audio (127.0.0.1:7355)':
-                _sample_rate = int(self.widgets["audioSampleRateSelector"].currentText())
-                _dev_index = self.audio_devices[_dev_name]["index"]
-            else:
+            if _dev_name == 'UDP Audio (127.0.0.1:7355)':
                 # Override sample rate for GQRX UDP input.
                 _sample_rate = 48000
+            elif _dev_name == ICOM_LAN_DEVICE_NAME:
+                # The Icom network protocol streams RX audio at a fixed 48 kHz.
+                _sample_rate = ICOM_LAN_SAMPLE_RATE
+
+                if self.widgets["icomLANHostEntry"].text().strip() == "":
+                    _error_msgbox = QMessageBox()
+                    _error_msgbox.setWindowTitle("Icom Radio Address Not Set")
+                    _error_msgbox.setText(
+                        "Please enter your radio's IP address in the Radio tab before starting!"
+                    )
+                    _error_msgbox.exec()
+
+                    return
+            else:
+                _sample_rate = int(self.widgets["audioSampleRateSelector"].currentText())
+                _dev_index = self.audio_devices[_dev_name]["index"]
 
             # Grab Horus Settings
             _modem_name = self.widgets["horusModemSelector"].currentText()
@@ -1458,7 +1551,24 @@ class MainWindow(QMainWindow):
                 worker = Worker(self.audio_stream.udp_listen_thread)
                 worker.signals.info.connect(self.handle_status_update)
                 self.threadpool.start(worker)
-            
+
+            elif _dev_name == ICOM_LAN_DEVICE_NAME:
+                self.audio_stream = IcomLANStream(
+                    host=self.widgets["icomLANHostEntry"].text().strip(),
+                    port=int(self.widgets["icomLANPortEntry"].text()),
+                    username=self.widgets["icomLANUsernameEntry"].text(),
+                    password=self.widgets["icomLANPasswordEntry"].text(),
+                    fs=_sample_rate,
+                    if_mode=self.widgets["icomLANOutputSelector"].currentText().startswith("IF"),
+                    block_size=self.fft_process.stride,
+                    fft_input=self.fft_process.add_samples,
+                    modem=self.horus_modem,
+                )
+
+                # Create Icom LAN stream worker thread
+                worker = Worker(self.audio_stream.listen_thread)
+                worker.signals.info.connect(self.handle_status_update)
+                self.threadpool.start(worker)
 
             else:
                 self.audio_stream = AudioStream(
