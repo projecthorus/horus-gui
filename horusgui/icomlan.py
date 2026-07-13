@@ -14,6 +14,7 @@ import random
 import select
 import socket
 import struct
+import threading
 import time
 
 import numpy as np
@@ -351,6 +352,10 @@ class IcomLANStream(object):
 
         self.listen_thread_running = True
 
+        # Set while the worker thread is not running - refer stop().
+        self._thread_exited = threading.Event()
+        self._thread_exited.set()
+
         # Channels, created per-session
         self.control = None
         self.civ = None
@@ -364,24 +369,33 @@ class IcomLANStream(object):
         if info_callback:
             self.stats_callback = info_callback
 
-        while self.listen_thread_running:
-            try:
-                self._session()
-            except Exception as e:
-                logging.error(f"Icom LAN - {str(e)}")
+        self._thread_exited.clear()
+        try:
+            while self.listen_thread_running:
+                try:
+                    self._session()
+                except Exception as e:
+                    logging.error(f"Icom LAN - {str(e)}")
 
-            self._close_channels()
+                self._close_channels()
 
-            if self.listen_thread_running:
-                logging.info("Icom LAN - Attempting reconnect in 5 seconds.")
-                _start = time.time()
-                while self.listen_thread_running and (time.time() - _start < 5.0):
-                    time.sleep(0.1)
+                if self.listen_thread_running:
+                    logging.info("Icom LAN - Attempting reconnect in 5 seconds.")
+                    _start = time.time()
+                    while self.listen_thread_running and (time.time() - _start < 5.0):
+                        time.sleep(0.1)
+        finally:
+            self._thread_exited.set()
 
         logging.debug("Stopped Icom LAN audio thread")
 
     def handle_samples(self, data, frame_count, time_info="", status_flags=""):
         """ Handle incoming audio samples (16-bit signed LE, mono, 48 kHz) """
+        # Don't touch the modem once a stop has been requested - it may be
+        # in the process of being closed.
+        if not self.listen_thread_running:
+            return
+
         if self.if_demod:
             data = self.if_demod.process(data)
 
@@ -395,8 +409,13 @@ class IcomLANStream(object):
                     self.stats_callback.emit(_stats)
 
     def stop(self):
-        """ Halt stream """
+        """
+        Halt stream. Blocks until the worker thread has exited, so the
+        modem can be safely closed by the caller afterwards.
+        """
         self.listen_thread_running = False
+        if not self._thread_exited.wait(timeout=5.0):
+            logging.warning("Icom LAN - Audio thread did not exit within timeout.")
 
     #
     # Internals
