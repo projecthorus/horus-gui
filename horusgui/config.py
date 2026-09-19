@@ -43,7 +43,7 @@ default_config = {
     "logging_enabled": False,
     "log_format": "CSV",
     "log_directory": "",
-    "fft_smoothing": False,
+    "fft_smoothing": True,
     "payload_list": json.dumps(horusdemodlib.payloads.HORUS_PAYLOAD_LIST),
     "custom_field_list": json.dumps({})
 }
