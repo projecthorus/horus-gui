@@ -920,6 +920,12 @@ class MainWindow(QMainWindow):
     def cleanup(self):
         self.running = False
 
+        # Persist current settings on exit
+        try:
+            save_config(self.widgets)
+        except Exception as e:
+            logging.error(f"Could not save configuration on exit - {str(e)}")
+
         try:
             if self.horus_modem:
                 self.horus_modem.close()
@@ -1763,11 +1769,6 @@ def main():
     app.aboutToQuit.connect(window.cleanup)
     window.show()
     sys.exit(app.exec())
-
-    # Start the Qt Loop
-    if (sys.flags.interactive != 1) or not hasattr(QtCore, "PYQT_VERSION"):
-        QApplication.instance().exec()
-        save_config(widgets)
 
 if __name__ == "__main__":
     main()
