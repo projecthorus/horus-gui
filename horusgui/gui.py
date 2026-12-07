@@ -491,7 +491,7 @@ class MainWindow(QMainWindow):
 
         w1_rotator_widget.setLayout(w1_rotator)
 
-        # Icom Network Radio (IC-9700) Settings
+        # Icom Network Radio Settings
         w1_icom_widget = QWidget()
         w1_icom = QGridLayout(w1_icom_widget)
         self.widgets["icomLANHeaderLabel"] = QLabel("<b><u>Icom Network Radio</u></b>")
