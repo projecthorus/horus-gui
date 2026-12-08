@@ -20,7 +20,7 @@ import time
 import numpy as np
 
 # Name used for this input in the audio device selection list.
-ICOM_LAN_DEVICE_NAME = "Icom IC-9700 Network (LAN)"
+ICOM_LAN_DEVICE_NAME = "Icom Network (LAN/WLAN)"
 
 # The Icom network protocol streams RX audio at a fixed 48 kHz.
 ICOM_LAN_SAMPLE_RATE = 48000

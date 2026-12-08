@@ -25,7 +25,7 @@ def init_audio(widgets):
     widgets["audioDeviceSelector"].clear()
     # Add in the 'dummy' GQRX UDP interface
     widgets["audioDeviceSelector"].addItem('UDP Audio (127.0.0.1:7355)')
-    # Add in the Icom Network Radio (IC-9700) interface
+    # Add in the Icom Network Radio interface
     widgets["audioDeviceSelector"].addItem(ICOM_LAN_DEVICE_NAME)
 
     
