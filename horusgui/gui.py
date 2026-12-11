@@ -50,6 +50,7 @@ parser.add_argument("--payload-id-list", type=str, default=None, help="Use suppl
 parser.add_argument("--custom-field-list", type=str, default=None, help="Use supplied Custom Field List instead of downloading a new one.")
 parser.add_argument("--libfix", action="store_true", default=False, help="Search for libhorus.dll/so in ./ instead of on the path.")
 parser.add_argument("--reset", action="store_true", default=False, help="Reset all configuration information on startup.")
+parser.add_argument("--autostart", action="store_true", help="Start decoding automatically after the GUI initializes.")
 parser.add_argument("-v", "--verbose", action="store_true", default=False, help="Verbose output (set logging level to DEBUG)")
 args = parser.parse_args()
 
@@ -564,7 +565,7 @@ class MainWindow(QMainWindow):
         w1_tab_widget.addTab(w1_habitat_widget, "SondeHub")
         w1_tab_widget.addTab(w1_other_widget, "Other")
         w1_tab_widget.addTab(w1_rotator_widget, "Rotator")
-        w1_tab_widget.addTab(w1_icom_widget, "Radio")
+        w1_tab_widget.addTab(w1_icom_widget, "Icom")
         w1_tab_widget.setStyleSheet("QTabBar {font: bold 14px;}")
 
         # The Radio tab is only shown when the Icom network audio device is
@@ -1690,6 +1691,8 @@ class MainWindow(QMainWindow):
         init_payloads(payload_id_list = args.payload_id_list, custom_field_list = args.custom_field_list)
         # Once initialised, enable the start button
         self.widgets["startDecodeButton"].setEnabled(True)
+        if args.autostart:
+            self.start_decoding()
 
     # Thread to update last packet age
     def decoded_age_thread(self, info_callback):

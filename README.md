@@ -117,6 +117,12 @@ Or run the helper startup script:
 $ (venv) python horus-gui.py
 ```
 
+Pass `--autostart` to start decoding automatically with your saved settings:
+
+```console
+$ (venv) python -m horusgui.gui --autostart
+```
+
 ### Updating
 As this repository is under regular development, you will likely need to update frequently. For those using the binary builds, this just means downloading a new file and running it. If you're running from source, this means updating both this repository, and horusdemodlib, on which it depends.
 
