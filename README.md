@@ -11,6 +11,11 @@ This project serves as a graphical front-end to [horusdemodlib](https://github.c
 
 A short guide on how to receive a Horus Binary payload using Horus-GUI is [available here](https://github.com/projecthorus/horusdemodlib/wiki/1.1-Horus-GUI-Reception-Guide-(Windows-Linux-OSX)).
 
+### Audio Sources
+In addition to sound card inputs, Horus-GUI supports:
+* **UDP Audio (127.0.0.1:7355)** - 48 kHz s16 UDP audio, as output by GQRX or SDR++.
+* **Icom Network (LAN/WLAN)** - Receives the RX audio stream directly from the network interface of an Icom IC-705 (and other radios using the Icom 'RS-BA1' network protocol). Configure the radio's address, control port (default 50001), and a Network User ID/password under the 'Radio' tab (only visible when this audio device is selected). On the radio, 'Network Control' must be enabled (MENU -> SET -> Connectors -> Network), and the radio power-cycled after enabling it. The 'Audio Output' selection must match the radio's Output Select setting (SET -> Connectors -> USB (B)/LAN Output): 'AF' streams demodulated speaker audio (set the radio to USB mode), while 'IF' streams the 12 kHz-centred IF passband, which Horus-GUI demodulates as USB - in both cases, tune the dial below the signal as you would for normal USB reception. "Raw IF (passband)" displays and searches within the full 12 kHz passband, which is helpful for sondes that drift, like the DFM17. Tested against the IC-705, IC-9700, and IC-905.
+
 ### Important Performance Notes
 The FSK demodulator at the core of this application expects the transmitter to behave like a modem. That is, it should:
 * Have a symbol rate which is close to the desired symbol rate (within +/- 1000 ppm).

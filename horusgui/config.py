@@ -35,10 +35,15 @@ default_config = {
     "rotator_host": "localhost",
     "rotator_port": 4533,
     "rotator_rangeinhibit": True,
+    "icom_lan_host": "",
+    "icom_lan_port": 50001,
+    "icom_lan_username": "iclan",
+    "icom_lan_password": "iclanpass",
+    "icom_lan_output": "IF (12 kHz IF)",
     "logging_enabled": False,
     "log_format": "CSV",
     "log_directory": "",
-    "fft_smoothing": False,
+    "fft_smoothing": True,
     "payload_list": json.dumps(horusdemodlib.payloads.HORUS_PAYLOAD_LIST),
     "custom_field_list": json.dumps({})
 }
@@ -128,6 +133,14 @@ def read_config(widgets):
         widgets["rotatorPortEntry"].setText(str(default_config["rotator_port"]))
         widgets["rotatorRangeInhibit"].setChecked(ValueToBool(default_config["rotator_rangeinhibit"]))
 
+        # Icom Network Radio Settings
+        widgets["icomLANHostEntry"].setText(str(default_config["icom_lan_host"]))
+        widgets["icomLANPortEntry"].setText(str(default_config["icom_lan_port"]))
+        widgets["icomLANUsernameEntry"].setText(str(default_config["icom_lan_username"]))
+        widgets["icomLANPasswordEntry"].setText(str(default_config["icom_lan_password"]))
+        # Fails silently back to AF if the stored value is not a valid selection.
+        widgets["icomLANOutputSelector"].setCurrentText(str(default_config["icom_lan_output"]))
+
         # Logging Settings
         widgets["loggingPathEntry"].setText(str(default_config["log_directory"]))
         widgets["loggingFormatSelector"].setCurrentText(default_config["log_format"])
@@ -179,6 +192,11 @@ def save_config(widgets):
         default_config["rotator_host"] = widgets["rotatorHostEntry"].text()
         default_config["rotator_port"] = int(widgets["rotatorPortEntry"].text())
         default_config["rotator_rangeinhibit"] = widgets["rotatorRangeInhibit"].isChecked()
+        default_config["icom_lan_host"] = widgets["icomLANHostEntry"].text()
+        default_config["icom_lan_port"] = int(widgets["icomLANPortEntry"].text())
+        default_config["icom_lan_username"] = widgets["icomLANUsernameEntry"].text()
+        default_config["icom_lan_password"] = widgets["icomLANPasswordEntry"].text()
+        default_config["icom_lan_output"] = widgets["icomLANOutputSelector"].currentText()
         default_config["logging_enabled"] = widgets["enableLoggingSelector"].isChecked()
         default_config["log_directory"] = widgets["loggingPathEntry"].text()
         default_config["log_format"] = widgets["loggingFormatSelector"].currentText()

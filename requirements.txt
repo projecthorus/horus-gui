@@ -3,5 +3,5 @@ pyaudio
 PyQt6
 pyqtgraph
 requests
-horusdemodlib>=0.6.1
+horusdemodlib>=0.6.2
 audioop-lts; python_version>='3.13'

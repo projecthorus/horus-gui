@@ -29,6 +29,7 @@ from pyqtgraph.dockarea import *
 from .widgets import *
 from .audio import *
 from .udpaudio import *
+from .icomlan import IcomLANStream, ICOM_LAN_DEVICE_NAME, ICOM_LAN_IF_CENTRE, ICOM_LAN_SAMPLE_RATE
 from .fft import *
 from .modem import *
 from .config import *
@@ -110,6 +111,9 @@ def resource_path(relative_path):
     return os.path.join(base_path, relative_path)
 
 
+ICOM_RAW_IF_LABEL = "Raw IF (full passband)"
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -118,10 +122,6 @@ class MainWindow(QMainWindow):
         self.threadpool = QThreadPool()
         self.stop_signal = False
 
-        # A few hardcoded defaults
-        self.DEFAULT_ESTIMATOR_MIN = 100
-        self.DEFAULT_ESTIMATOR_MAX = 4000
-
         # Global widget store
         self.widgets = {}
 
@@ -129,6 +129,8 @@ class MainWindow(QMainWindow):
         self.audio_devices = {}
 
         # Processor objects
+        self.spectrum_origin = 0.0  # Input frequency corresponding to zero on the plot.
+        self.manual_regions = {}  # Remember the selection in each frequency coordinate system.
         self.audio_stream = None
         self.fft_process = None
         self.horus_modem = None
@@ -490,13 +492,86 @@ class MainWindow(QMainWindow):
 
         w1_rotator_widget.setLayout(w1_rotator)
 
+        # Icom Network Radio Settings
+        w1_icom_widget = QWidget()
+        w1_icom = QGridLayout(w1_icom_widget)
+        self.widgets["icomLANHeaderLabel"] = QLabel("<b><u>Icom Network Radio</u></b>")
+        self.widgets["icomLANNotesLabel"] = QLabel(
+            f"Used with the '{ICOM_LAN_DEVICE_NAME}'\naudio device selection."
+        )
+
+        self.widgets["icomLANHostLabel"] = QLabel("<b>Radio Address:</b>")
+        self.widgets["icomLANHostEntry"] = QLineEdit("")
+        self.widgets["icomLANHostEntry"].setToolTip(
+            "IP address or hostname of the radio, as configured in\n"\
+            "the radio's SET -> Connectors -> Network settings."
+        )
+
+        self.widgets["icomLANPortLabel"] = QLabel("<b>Control Port:</b>")
+        self.widgets["icomLANPortEntry"] = QLineEdit("50001")
+        self.widgets["icomLANPortEntry"].setMaxLength(5)
+        self.widgets["icomLANPortEntry"].setToolTip(
+            "The radio's Control Port (UDP). Default: 50001"
+        )
+
+        self.widgets["icomLANUsernameLabel"] = QLabel("<b>Username:</b>")
+        self.widgets["icomLANUsernameEntry"] = QLineEdit("")
+        self.widgets["icomLANUsernameEntry"].setToolTip(
+            "A Network User ID configured on the radio\n"\
+            "(SET -> Connectors -> Network -> Network User1/2)."
+        )
+
+        self.widgets["icomLANPasswordLabel"] = QLabel("<b>Password:</b>")
+        self.widgets["icomLANPasswordEntry"] = QLineEdit("")
+        # self.widgets["icomLANPasswordEntry"].setEchoMode(QLineEdit.EchoMode.Password)
+        self.widgets["icomLANPasswordEntry"].setToolTip(
+            "The password for the Network User.\n"\
+            "Note: This is stored in plain text in the Horus-GUI configuration."
+        )
+
+        self.widgets["icomLANOutputLabel"] = QLabel("<b>Audio Output:</b>")
+        self.widgets["icomLANOutputSelector"] = QComboBox()
+        self.widgets["icomLANOutputSelector"].addItem("AF (Demodulated Audio)")
+        self.widgets["icomLANOutputSelector"].addItem("IF (12 kHz IF)", userData=True)
+        self.widgets["icomLANOutputSelector"].addItem(ICOM_RAW_IF_LABEL)
+        self.widgets["icomLANOutputSelector"].setToolTip(
+            "Must match the radio's SET -> Connectors -> USB (B)/LAN Output\n"\
+            "-> Output Select setting.\n"\
+            "AF: The radio streams demodulated speaker audio (set the radio to USB mode).\n"\
+            "IF: The radio streams its 12 kHz-centred IF passband, which Horus-GUI\n"\
+            "demodulates as USB. Tune the dial below the signal as usual.\n"
+            "Raw IF: Set the radio output to IF. Pass samples directly to the FFT and modem."
+        )
+
+        w1_icom.addWidget(self.widgets["icomLANHeaderLabel"], 0, 0, 1, 2)
+        w1_icom.addWidget(self.widgets["icomLANHostLabel"], 1, 0, 1, 1)
+        w1_icom.addWidget(self.widgets["icomLANHostEntry"], 1, 1, 1, 1)
+        w1_icom.addWidget(self.widgets["icomLANPortLabel"], 2, 0, 1, 1)
+        w1_icom.addWidget(self.widgets["icomLANPortEntry"], 2, 1, 1, 1)
+        w1_icom.addWidget(self.widgets["icomLANUsernameLabel"], 3, 0, 1, 1)
+        w1_icom.addWidget(self.widgets["icomLANUsernameEntry"], 3, 1, 1, 1)
+        w1_icom.addWidget(self.widgets["icomLANPasswordLabel"], 4, 0, 1, 1)
+        w1_icom.addWidget(self.widgets["icomLANPasswordEntry"], 4, 1, 1, 1)
+        w1_icom.addWidget(self.widgets["icomLANOutputLabel"], 5, 0, 1, 1)
+        w1_icom.addWidget(self.widgets["icomLANOutputSelector"], 5, 1, 1, 1)
+        w1_icom.addWidget(self.widgets["icomLANNotesLabel"], 6, 0, 1, 2)
+        w1_icom.setRowStretch(7, 1)
+        w1_icom_widget.setLayout(w1_icom)
+
         w1_tab_widget = QTabWidget()
         w1_tab_widget.setTabPosition(QTabWidget.TabPosition.North)
         w1_tab_widget.tabBar().setExpanding(True)
         w1_tab_widget.addTab(w1_habitat_widget, "SondeHub")
         w1_tab_widget.addTab(w1_other_widget, "Other")
         w1_tab_widget.addTab(w1_rotator_widget, "Rotator")
+        w1_tab_widget.addTab(w1_icom_widget, "Radio")
         w1_tab_widget.setStyleSheet("QTabBar {font: bold 14px;}")
+
+        # The Radio tab is only shown when the Icom network audio device is
+        # selected - refer update_audio_sample_rates.
+        self.widgets["settingsTabs"] = w1_tab_widget
+        self.widgets["icomLANTab"] = w1_icom_widget
+        w1_tab_widget.setTabVisible(w1_tab_widget.indexOf(w1_icom_widget), False)
 
         # Add widgets to left column
         left_column.addWidget(w1_audio_groupbox) #, 0, 0, 1, 1)
@@ -848,6 +923,12 @@ class MainWindow(QMainWindow):
     def cleanup(self):
         self.running = False
 
+        # Persist current settings on exit
+        try:
+            save_config(self.widgets)
+        except Exception as e:
+            logging.error(f"Could not save configuration on exit - {str(e)}")
+
         try:
             if self.horus_modem:
                 self.horus_modem.close()
@@ -886,6 +967,14 @@ class MainWindow(QMainWindow):
         """ Update the sample-rate dropdown when a different audio device is selected.  """
         # Pass widgets straight on to function from .audio
         populate_sample_rates(self.widgets)
+
+        # Only show the Radio settings tab when the Icom network input is selected.
+        if "settingsTabs" in self.widgets:
+            _tabs = self.widgets["settingsTabs"]
+            _tabs.setTabVisible(
+                _tabs.indexOf(self.widgets["icomLANTab"]),
+                self.widgets["audioDeviceSelector"].currentText() == ICOM_LAN_DEVICE_NAME,
+            )
 
 
     def update_modem_settings(self):
@@ -990,12 +1079,31 @@ class MainWindow(QMainWindow):
         logging.debug(f"Updated Sondebub Inhibit state: {self.sondehub_uploader.inhibit}")
 
 
+    def configure_spectrum(self, raw_if, sample_rate):
+        """Set the FFT search band and the display coordinates for this session."""
+        origin = ICOM_LAN_IF_CENTRE if raw_if else 0.0
+        self.default_estimator_limits = (100, sample_rate // 2 - 100) if raw_if else (100, 4000)
+        if origin == self.spectrum_origin:
+            return
+
+        region = self.widgets["estimatorRange"]
+        self.manual_regions[self.spectrum_origin] = region.getRegion()
+        self.spectrum_origin = origin
+        low, high = (freq - origin for freq in self.default_estimator_limits)
+        plot = self.widgets["spectrumPlot"]
+        plot.setLimits(xMin=low, xMax=high)
+        plot.setXRange(low, high, padding=0)
+        plot.setLabel("bottom", "Offset from dial" if raw_if else "Frequency", units="Hz")
+        region.setBounds((low, high))
+        region.setRegion(self.manual_regions.get(origin, (low, high)))
+
+
     def update_manual_estimator(self):
         """ Push a change to the manually defined estimator limits into the modem """
         _limits = self.widgets["estimatorRange"].getRegion()
 
-        _lower = _limits[0]
-        _upper = _limits[1]
+        _lower = _limits[0] + self.spectrum_origin
+        _upper = _limits[1] + self.spectrum_origin
 
         if self.horus_modem != None:
             self.horus_modem.set_estimator_limits(_lower, _upper)
@@ -1011,7 +1119,7 @@ class MainWindow(QMainWindow):
                 self.widgets["spectrumPlot"].removeItem(self.widgets["estimatorRange"])
                 # Reset modem estimator limits to their defaults.
                 if self.horus_modem != None:
-                    self.horus_modem.set_estimator_limits(self.DEFAULT_ESTIMATOR_MIN, self.DEFAULT_ESTIMATOR_MAX)
+                    self.horus_modem.set_estimator_limits(*self.default_estimator_limits)
             except:
                 pass
 
@@ -1025,14 +1133,17 @@ class MainWindow(QMainWindow):
     def handle_fft_update(self, data):
         """ Handle a new FFT update """
 
-        _scale = data["scale"]
+        _scale = data["scale"] - self.spectrum_origin
         _data = data["fft"]
         _dbfs = data["dbfs"]
 
         if self.widgets["fftSmoothingSelector"].isChecked():
-            _tc = 0.25
-            _plot_data = (self.widgets["spectrumPlotData"].getData()[1] * (1 - _tc) + (_data * _tc))
-            self.widgets["spectrumPlotData"].setData(_scale, _plot_data)
+            previous = self.widgets["spectrumPlotData"].getData()[1]
+            if previous is not None and previous.shape == _data.shape:
+                _data_smoothed = previous * 0.75 + _data * 0.25
+            else:
+                _data_smoothed = _data
+            self.widgets["spectrumPlotData"].setData(_scale, _data_smoothed)
         else:
             self.widgets["spectrumPlotData"].setData(_scale, _data)
 
@@ -1079,12 +1190,15 @@ class MainWindow(QMainWindow):
         for _i in range(len(status.extended_stats.f_est)):
             _fest_pos = float(status.extended_stats.f_est[_i])
             if _fest_pos != 0.0:
+                _fest_pos -= self.spectrum_origin
                 _fest_average += _fest_pos
                 _fest_count += 1
                 self.widgets["estimatorLines"][_i].setPos(_fest_pos)
+                self.widgets["estimatorLines"][_i].show()
+            else:
+                self.widgets["estimatorLines"][_i].hide()
 
-        _fest_average = _fest_average/_fest_count
-        self.widgets["fest_float"] = _fest_average
+        self.widgets["fest_float"] = _fest_average / _fest_count if _fest_count else None
 
         # Update SNR Plot
         _time = time.time()
@@ -1159,8 +1273,8 @@ class MainWindow(QMainWindow):
             if self.widgets["dialFreqEntry"].text() != "":
                 try:
                     _radio_dial = float(self.widgets["dialFreqEntry"].text())*1e6
-                    if self.widgets["fest_float"]:
-                        # Add on the centre frequency estimation onto the dial frequency.
+                    if self.widgets["fest_float"] is not None:
+                        # The mean tone offset is relative to the dial, including in raw IF mode.
                         _radio_dial += self.widgets["fest_float"]
 
                 except:
@@ -1363,12 +1477,25 @@ class MainWindow(QMainWindow):
             self.widgets['latestDecodedAgeData'].setText("No packet yet!")
             # Grab settings off widgets
             _dev_name = self.widgets["audioDeviceSelector"].currentText()
-            if _dev_name != 'UDP Audio (127.0.0.1:7355)':
-                _sample_rate = int(self.widgets["audioSampleRateSelector"].currentText())
-                _dev_index = self.audio_devices[_dev_name]["index"]
-            else:
+            if _dev_name == 'UDP Audio (127.0.0.1:7355)':
                 # Override sample rate for GQRX UDP input.
                 _sample_rate = 48000
+            elif _dev_name == ICOM_LAN_DEVICE_NAME:
+                # The Icom network protocol streams RX audio at a fixed 48 kHz.
+                _sample_rate = ICOM_LAN_SAMPLE_RATE
+
+                if self.widgets["icomLANHostEntry"].text().strip() == "":
+                    _error_msgbox = QMessageBox()
+                    _error_msgbox.setWindowTitle("Icom Radio Address Not Set")
+                    _error_msgbox.setText(
+                        "Please enter your radio's IP address in the Radio tab before starting!"
+                    )
+                    _error_msgbox.exec()
+
+                    return
+            else:
+                _sample_rate = int(self.widgets["audioSampleRateSelector"].currentText())
+                _dev_index = self.audio_devices[_dev_name]["index"]
 
             # Grab Horus Settings
             _modem_name = self.widgets["horusModemSelector"].currentText()
@@ -1380,9 +1507,14 @@ class MainWindow(QMainWindow):
             else:
                 _modem_tone_spacing = -1
 
+            raw_if = (_dev_name == ICOM_LAN_DEVICE_NAME and
+                      self.widgets["icomLANOutputSelector"].currentText() == ICOM_RAW_IF_LABEL)
+            self.configure_spectrum(raw_if, _sample_rate)
+            self.widgets["fest_float"] = None
+
             # Reset Frequency Estimator indicators
             for _line in self.widgets["estimatorLines"]:
-                _line.setPos(-1000)
+                _line.hide()
 
             # Reset data fields
             self.widgets["latestRawSentenceData"].setText("NO DATA")
@@ -1413,7 +1545,8 @@ class MainWindow(QMainWindow):
                 nfft=NFFT, 
                 stride=STRIDE,
                 update_decimation=1,
-                fs=_sample_rate, 
+                fs=_sample_rate,
+                range=self.default_estimator_limits,
             )
 
             # Create FFT Processor worker thread
@@ -1442,7 +1575,7 @@ class MainWindow(QMainWindow):
             if self.widgets["horusManualEstimatorSelector"].isChecked():
                 self.update_manual_estimator()
             else:
-                self.horus_modem.set_estimator_limits(self.DEFAULT_ESTIMATOR_MIN, self.DEFAULT_ESTIMATOR_MAX)
+                self.horus_modem.set_estimator_limits(*self.default_estimator_limits)
 
             # Setup Audio (or UDP input)
             if _dev_name == 'UDP Audio (127.0.0.1:7355)':
@@ -1458,7 +1591,24 @@ class MainWindow(QMainWindow):
                 worker = Worker(self.audio_stream.udp_listen_thread)
                 worker.signals.info.connect(self.handle_status_update)
                 self.threadpool.start(worker)
-            
+
+            elif _dev_name == ICOM_LAN_DEVICE_NAME:
+                self.audio_stream = IcomLANStream(
+                    host=self.widgets["icomLANHostEntry"].text().strip(),
+                    port=int(self.widgets["icomLANPortEntry"].text()),
+                    username=self.widgets["icomLANUsernameEntry"].text(),
+                    password=self.widgets["icomLANPasswordEntry"].text(),
+                    fs=_sample_rate,
+                    if_mode=bool(self.widgets["icomLANOutputSelector"].currentData()),
+                    block_size=self.fft_process.stride,
+                    fft_input=self.fft_process.add_samples,
+                    modem=self.horus_modem,
+                )
+
+                # Create Icom LAN stream worker thread
+                worker = Worker(self.audio_stream.listen_thread)
+                worker.signals.info.connect(self.handle_status_update)
+                self.threadpool.start(worker)
 
             else:
                 self.audio_stream = AudioStream(
@@ -1653,11 +1803,6 @@ def main():
     app.aboutToQuit.connect(window.cleanup)
     window.show()
     sys.exit(app.exec())
-
-    # Start the Qt Loop
-    if (sys.flags.interactive != 1) or not hasattr(QtCore, "PYQT_VERSION"):
-        QApplication.instance().exec()
-        save_config(widgets)
 
 if __name__ == "__main__":
     main()
