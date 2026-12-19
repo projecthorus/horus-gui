@@ -931,14 +931,14 @@ class MainWindow(QMainWindow):
             logging.error(f"Could not save configuration on exit - {str(e)}")
 
         try:
-            if self.horus_modem:
-                self.horus_modem.close()
-                self.horus_modem = None
+            self.audio_stream.stop()
         except Exception as e:
             pass
 
         try:
-            self.audio_stream.stop()
+            if self.horus_modem:
+                self.horus_modem.close()
+                self.horus_modem = None
         except Exception as e:
             pass
 

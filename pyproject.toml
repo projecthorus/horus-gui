@@ -1,6 +1,6 @@
 [tool.poetry]
 name = "horusgui"
-version = "0.6.1"
+version = "0.6.2"
 description = ""
 authors = ["Mark Jessop <vk5qi@rfhead.net>"]
 
@@ -10,7 +10,7 @@ requests = "^2.24.0"
 PyQt6 = "^6.7.0"
 pyqtgraph = "^0.12.3"
 pyaudio = "^0.2.11"
-horusdemodlib = ">=0.6.1"
+horusdemodlib = ">=0.6.2"
 
 [tool.poetry.dev-dependencies]
 

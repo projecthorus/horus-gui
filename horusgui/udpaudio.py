@@ -1,7 +1,6 @@
 # UDP Audio Source (Obtaining audio from GQRX)
 import socket
-import traceback
-#from threading import Thread
+from threading import Event, Lock
 
 
 class UDPStream(object):
@@ -18,41 +17,36 @@ class UDPStream(object):
         self.modem = modem
         self.stats_callback = stats_callback
 
-        # Start audio stream
-        self.listen_thread_running = True
-        #self.listen_thread = Thread(target=self.udp_listen_thread)
-        #self.listen_thread.start()
-
+        self._stopped = Event()
+        self._listener_lock = Lock()
 
     def udp_listen_thread(self, info_callback=None):
-        """ Open a UDP socket and listen for incoming data """
+        """Open a UDP socket and listen for incoming data."""
+        with self._listener_lock:
+            # The thread pool may start this worker after Stop was clicked.
+            if self._stopped.is_set():
+                return
 
-        if info_callback:
-            self.stats_callback = info_callback
+            if info_callback:
+                self.stats_callback = info_callback
 
-        self.s = socket.socket(socket.AF_INET,socket.SOCK_DGRAM)
-        self.s.settimeout(1)
-        self.s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                sock.settimeout(0.1)
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                try:
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+                except (AttributeError, OSError):
+                    pass
 
-        # OSX Specific
-        try:
-            self.s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
-        except:
-            pass
-    
-        self.s.bind(('127.0.0.1',self.udp_port))
-        while self.listen_thread_running:
-            try:
-                m = self.s.recvfrom(65535)
-            except socket.timeout:
-                m = None
-            except:
-                traceback.print_exc()
-            
-            if m != None:
-                self.handle_samples(m[0], len(m[0])//2)
+                sock.bind(('127.0.0.1', self.udp_port))
+                while not self._stopped.is_set():
+                    try:
+                        data, _ = sock.recvfrom(65535)
+                    except socket.timeout:
+                        continue
 
-        self.s.close()
+                    if not self._stopped.is_set():
+                        self.handle_samples(data, len(data) // 2)
 
     def handle_samples(self, data, frame_count, time_info="", status_flags=""):
         """ Handle incoming samples from pyaudio """
@@ -73,7 +67,10 @@ class UDPStream(object):
 
     def stop(self):
         """ Halt stream """
-        self.listen_thread_running = False
+        self._stopped.set()
+        # Wait for any native modem call and socket cleanup before GUI teardown.
+        with self._listener_lock:
+            pass
 
 
 if __name__ == "__main__":
