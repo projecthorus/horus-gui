@@ -23,7 +23,7 @@
 #       record_ic9700_samples.py) from an IC-9700 receiving a live Horus
 #       Binary v3 transmitter ('4FSKTEST', 32-byte frames, ~3 second TX
 #       cycle) with the radio's Output Select set to IF, so select
-#       'IF (12 kHz IF)' when replaying it. The 4FSK signal sits ~1.7 kHz
+#       'IF (24 kHz Span)' when replaying it. The 4FSK signal sits ~1.7 kHz
 #       above the 12 kHz IF centre, and decodes 19 CRC-valid telemetry
 #       packets per pass through the file.
 #
