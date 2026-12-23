@@ -871,6 +871,11 @@ class MainWindow(QMainWindow):
 
 
     def post_initialize(self):
+        # The selectors can change while saved settings are being restored.
+        self.widgets["audioDeviceSelector"].currentTextChanged.connect(self.configure_spectrum)
+        self.widgets["icomLANOutputSelector"].currentTextChanged.connect(self.configure_spectrum)
+        self.configure_spectrum()
+
         # Audio Initialization
         self.audio_devices = init_audio(self.widgets)
 
@@ -1079,10 +1084,12 @@ class MainWindow(QMainWindow):
         logging.debug(f"Updated Sondebub Inhibit state: {self.sondehub_uploader.inhibit}")
 
 
-    def configure_spectrum(self, raw_if, sample_rate):
-        """Set the FFT search band and the display coordinates for this session."""
+    def configure_spectrum(self):
+        """Match the spectrum and estimator bounds to the selected input."""
+        raw_if = (self.widgets["audioDeviceSelector"].currentText() == ICOM_LAN_DEVICE_NAME and
+                  self.widgets["icomLANOutputSelector"].currentText() == ICOM_RAW_IF_LABEL)
         origin = ICOM_LAN_IF_CENTRE if raw_if else 0.0
-        self.default_estimator_limits = (100, sample_rate // 2 - 100) if raw_if else (100, 4000)
+        self.default_estimator_limits = (100, ICOM_LAN_SAMPLE_RATE // 2 - 100) if raw_if else (100, 4000)
         if origin == self.spectrum_origin:
             return
 
@@ -1091,8 +1098,13 @@ class MainWindow(QMainWindow):
         self.spectrum_origin = origin
         low, high = (freq - origin for freq in self.default_estimator_limits)
         plot = self.widgets["spectrumPlot"]
-        plot.setLimits(xMin=low, xMax=high)
-        plot.setXRange(low, high, padding=0)
+        # Show the full IF span while keeping the estimator clear of DC and Nyquist.
+        plot_low, plot_high = (-origin, ICOM_LAN_SAMPLE_RATE / 2 - origin) if raw_if else (low, high)
+        self.widgets["spectrumPlotData"].clear()
+        for line in self.widgets["estimatorLines"]:
+            line.hide()
+        plot.setLimits(xMin=plot_low, xMax=plot_high)
+        plot.setXRange(plot_low, plot_high, padding=0)
         plot.setLabel("bottom", "Offset from dial" if raw_if else "Frequency", units="Hz")
         region.setBounds((low, high))
         region.setRegion(self.manual_regions.get(origin, (low, high)))
@@ -1507,9 +1519,6 @@ class MainWindow(QMainWindow):
             else:
                 _modem_tone_spacing = -1
 
-            raw_if = (_dev_name == ICOM_LAN_DEVICE_NAME and
-                      self.widgets["icomLANOutputSelector"].currentText() == ICOM_RAW_IF_LABEL)
-            self.configure_spectrum(raw_if, _sample_rate)
             self.widgets["fest_float"] = None
 
             # Reset Frequency Estimator indicators
@@ -1638,6 +1647,7 @@ class MainWindow(QMainWindow):
 
             # Grey out some selectors, so the user cannot adjust them while we are decoding.
             self.widgets["audioDeviceSelector"].setEnabled(False)
+            self.widgets["icomLANOutputSelector"].setEnabled(False)
             self.widgets["audioSampleRateSelector"].setEnabled(False)
             self.widgets["horusModemSelector"].setEnabled(False)
             self.widgets["horusModemRateSelector"].setEnabled(False)
@@ -1669,6 +1679,7 @@ class MainWindow(QMainWindow):
             
             # Re-Activate selectors.
             self.widgets["audioDeviceSelector"].setEnabled(True)
+            self.widgets["icomLANOutputSelector"].setEnabled(True)
             self.widgets["audioSampleRateSelector"].setEnabled(True)
             self.widgets["horusModemSelector"].setEnabled(True)
             self.widgets["horusModemRateSelector"].setEnabled(True)
