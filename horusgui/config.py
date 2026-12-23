@@ -11,6 +11,7 @@ from pyqtgraph.Qt import QtCore
 from . import __version__
 from .modem import populate_modem_settings
 from .audio import populate_sample_rates
+from .icomlan import ICOM_WIDE_IF_LABEL
 from horusdemodlib.payloads import download_latest_payload_id_list, download_latest_custom_field_list, read_payload_list, read_custom_field_list
 import horusdemodlib.payloads
 
@@ -39,7 +40,7 @@ default_config = {
     "icom_lan_port": 50001,
     "icom_lan_username": "iclan",
     "icom_lan_password": "iclanpass",
-    "icom_lan_output": "IF (12 kHz IF)",
+    "icom_lan_output": ICOM_WIDE_IF_LABEL,
     "logging_enabled": False,
     "log_format": "CSV",
     "log_directory": "",
@@ -97,6 +98,9 @@ def read_config(widgets):
                 default_config[_setting] = _new_setting
         except Exception as e:
             logging.debug("Missing config setting: " + _setting)
+
+    if default_config["icom_lan_output"] in ("IF (12 kHz IF)", "Raw IF (full passband)", "IF (12 kHz)", "IF (24 kHz span)"):
+        default_config["icom_lan_output"] = ICOM_WIDE_IF_LABEL
 
     if widgets:
         # Habitat Settings
