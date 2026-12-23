@@ -112,6 +112,9 @@ def resource_path(relative_path):
 
 
 class MainWindow(QMainWindow):
+    icom_dial_changed = pyqtSignal(object, object)
+    icom_output_prompt = pyqtSignal(object, object, str, str, object)
+
     def __init__(self):
         super().__init__()
         self.resize(1500, 800)
@@ -129,6 +132,8 @@ class MainWindow(QMainWindow):
         self.spectrum_origin = 0.0  # Input frequency corresponding to zero on the plot.
         self.manual_regions = {}  # Remember the selection in each frequency coordinate system.
         self.audio_stream = None
+        self.icom_output_dialog = None
+        self.icom_output_prompt.connect(self.show_icom_output_prompt)
         self.fft_process = None
         self.horus_modem = None
         self.sondehub_uploader = None
@@ -301,8 +306,24 @@ class MainWindow(QMainWindow):
         self.widgets["dialFreqEntry"] = QLineEdit("")
         self.widgets["dialFreqEntry"].setToolTip(
             "Optional entry of your radio's dial frequency in MHz (e.g. 437.600).\n"\
-            "Used to provide frequency information on SondeHub-Amateur."\
+            "Icom Network reads the dial from the radio. If the read times out,\n"\
+            "telemetry uploads continue without a frequency."\
         )
+        self.icom_dial_display = QLineEdit()
+        self.icom_dial_display.setEnabled(False)
+        self.icom_dial_display.setPlaceholderText("Awaiting radio")
+        self.icom_dial_display.setToolTip("Live LAN/WLAN dial frequency in MHz.")
+        dial_fields = QStackedWidget()
+        dial_fields.addWidget(self.widgets["dialFreqEntry"])
+        dial_fields.addWidget(self.icom_dial_display)
+
+        def select_dial_field(device):
+            dial_fields.setCurrentIndex(1 if device == ICOM_LAN_DEVICE_NAME else 0)
+
+        device_selector = self.widgets["audioDeviceSelector"]
+        device_selector.currentTextChanged.connect(select_dial_field)
+        select_dial_field(device_selector.currentText())
+        self.icom_dial_changed.connect(self.show_icom_dial)
         self.widgets["sondehubPositionNotesLabel"] = QLabel("")
 
         self.widgets["saveSettingsButton"] = QPushButton("Save Settings")
@@ -322,7 +343,7 @@ class MainWindow(QMainWindow):
         w1_habitat.addWidget(self.widgets["userRadioLabel"], 5, 0, 1, 1)
         w1_habitat.addWidget(self.widgets["userRadioEntry"], 5, 1, 1, 2)
         w1_habitat.addWidget(self.widgets["dialFreqLabel"], 6, 0, 1, 1)
-        w1_habitat.addWidget(self.widgets["dialFreqEntry"], 6, 1, 1, 2)
+        w1_habitat.addWidget(dial_fields, 6, 1, 1, 2)
         w1_habitat.addWidget(self.widgets["habitatUploadPosition"], 7, 0, 1, 3)
         w1_habitat.addWidget(self.widgets["sondehubPositionNotesLabel"], 8, 0, 1, 3)
         w1_habitat.setRowStretch(9, 1) 
@@ -1081,7 +1102,7 @@ class MainWindow(QMainWindow):
     def configure_spectrum(self):
         """Match the spectrum and estimator bounds to the selected input."""
         wide_if = (self.widgets["audioDeviceSelector"].currentText() == ICOM_LAN_DEVICE_NAME and
-                   self.widgets["icomLANOutputSelector"].currentText() == ICOM_WIDE_IF_LABEL)
+                  self.widgets["icomLANOutputSelector"].currentText() == ICOM_WIDE_IF_LABEL)
         origin = ICOM_LAN_IF_CENTRE if wide_if else 0.0
         self.default_estimator_limits = (100, ICOM_LAN_SAMPLE_RATE // 2 - 100) if wide_if else (100, 4000)
         if origin == self.spectrum_origin:
@@ -1248,11 +1269,19 @@ class MainWindow(QMainWindow):
         else:
             return np.max(self.widgets["snrPlotSNR"])
 
-    def handle_new_packet_emit(self, frame):
-        self.new_packet_signal.info.emit(frame)
+    def show_icom_dial(self, stream, hz):
+        if stream is self.audio_stream and self.running:
+            self.icom_dial_display.setText(f"{hz / 1e6:.6f}" if hz else "")
 
-    def handle_new_packet(self, frame):
+    def handle_new_packet_emit(self, frame):
+        stream = self.audio_stream
+        from_icom = isinstance(stream, IcomLANStream)
+        frequency = stream.packet_frequency_hz(frame) if from_icom else None
+        self.new_packet_signal.info.emit((frame, from_icom, frequency))
+
+    def handle_new_packet(self, packet):
         """ Handle receipt of a newly decoded packet """
+        frame, from_icom, frequency = packet
 
         if len(frame.data) > 0:
             if type(frame.data) == bytes:
@@ -1274,9 +1303,9 @@ class MainWindow(QMainWindow):
             #logging.info(f"Packet SNR: {_snr:.2f}")
 
             # Grab other metadata out of the GUI
-            _radio_dial = None
+            _radio_dial = frequency
 
-            if self.widgets["dialFreqEntry"].text() != "":
+            if not from_icom and self.widgets["dialFreqEntry"].text() != "":
                 try:
                     _radio_dial = float(self.widgets["dialFreqEntry"].text())*1e6
                     if self.widgets["fest_float"] is not None:
@@ -1458,6 +1487,68 @@ class MainWindow(QMainWindow):
 
 
 
+    def show_icom_output_prompt(self, stream, decision, radio, reason, actual):
+        if not self.running or stream is not self.audio_stream or decision is not stream.output_decision:
+            return
+        if self.icom_output_dialog:
+            self.icom_output_dialog.close()
+        dialog = QMessageBox(self)
+        self.icom_output_dialog = dialog
+        dialog.setWindowTitle("Icom LAN/WLAN output")
+        target = stream.desired_output
+        selection = ICOM_WIDE_IF_LABEL if target == "IF" else "AF (Demodulated Audio)"
+        role = QMessageBox.ButtonRole
+        actions = {}
+        if reason == "mismatch":
+            # Match the Radio tab's label size, with emphasis on the question.
+            if hasattr(QMessageBox, "Option"):
+                dialog.setOption(QMessageBox.Option.DontUseNativeDialog)
+            dialog.setText(f"The {radio} is sending {actual}. Horus GUI is set to {selection}.")
+            dialog.setInformativeText(f"Change the radio’s LAN/WLAN output to {target}?")
+            body_font = self.widgets["icomLANOutputLabel"].font()
+            dialog.findChild(QLabel, "qt_msgbox_label").setFont(body_font)
+            question_font = QFont(body_font)
+            question_font.setBold(True)
+            dialog.findChild(QLabel, "qt_msgbox_informativelabel").setFont(question_font)
+            actions[dialog.addButton(f"Change to {target}", role.AcceptRole)] = "change"
+        else:
+            if reason == "still_mismatch":
+                message = f"The {radio} still reports {actual}. Horus GUI is set to {selection}."
+            elif reason == "unsupported":
+                message = f"LAN/WLAN output verification is unavailable for {radio}."
+            else:
+                message = f"Couldn’t verify the LAN/WLAN output on the {radio}."
+            dialog.setText(message)
+            if reason != "unsupported":
+                actions[dialog.addButton("Check Again", role.ActionRole)] = "retry"
+            if reason in ("unverified", "unsupported"):
+                actions[dialog.addButton("Start without verification", role.AcceptRole)] = "continue"
+        cancel = dialog.addButton("Cancel Start", role.RejectRole)
+        dialog.setDefaultButton(cancel)
+        dialog.setEscapeButton(cancel)
+
+        def finished():
+            if self.icom_output_dialog is dialog:
+                self.icom_output_dialog = None
+            if self.running and stream is self.audio_stream and decision is stream.output_decision:
+                action = actions.get(dialog.clickedButton())
+                if action:
+                    decision.put(action)
+                else:
+                    self.start_decoding()  # Use the normal Stop path on the GUI thread.
+            dialog.deleteLater()
+
+        # A network disconnect can invalidate the question while it is on screen.
+        def dismiss_expired_prompt():
+            if stream.output_decision is not decision:
+                dialog.close()
+
+        timer = QTimer(dialog)
+        timer.timeout.connect(dismiss_expired_prompt)
+        timer.start(250)
+        dialog.finished.connect(finished)
+        dialog.open()
+
     def start_decoding(self):
         """
         Read settings from the GUI
@@ -1597,6 +1688,9 @@ class MainWindow(QMainWindow):
 
             elif _dev_name == ICOM_LAN_DEVICE_NAME:
                 self.audio_stream = IcomLANStream(
+                    desired_output="IF" if self.widgets["icomLANOutputSelector"].currentText() == ICOM_WIDE_IF_LABEL else "AF",
+                    output_prompt=self.icom_output_prompt.emit,
+                    dial_changed=self.icom_dial_changed.emit,
                     host=self.widgets["icomLANHostEntry"].text().strip(),
                     port=int(self.widgets["icomLANPortEntry"].text()),
                     username=self.widgets["icomLANUsernameEntry"].text(),
@@ -1667,6 +1761,9 @@ class MainWindow(QMainWindow):
 
             self.widgets["startDecodeButton"].setText("Start")
             self.running = False
+            self.icom_dial_display.clear()
+            if self.icom_output_dialog:
+                self.icom_output_dialog.close()
 
             logging.info("Stopped Audio Processing.")
             
@@ -1792,7 +1889,7 @@ class ConsoleHandler(logging.Handler):
 
     def emit(self, record):
         _time = datetime.datetime.now()
-        _text = f"{_time.strftime('%H:%M:%S')} [{record.levelname}]  {record.msg}"
+        _text = f"{_time.strftime('%H:%M:%S')} [{record.levelname}]  {record.getMessage()}"
         
         # TODO -- create gentle dismount when exiting
         try:

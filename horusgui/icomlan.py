@@ -10,6 +10,7 @@
 #   - kappanhang (https://github.com/nonoo/kappanhang) - MIT
 #
 import logging
+from queue import Empty, Queue
 import random
 import select
 import socket
@@ -23,6 +24,17 @@ import numpy as np
 ICOM_LAN_DEVICE_NAME = "Icom Network (LAN/WLAN)"
 
 ICOM_WIDE_IF_LABEL = "IF (24 kHz Span)"
+
+_DIAL_POLL_INTERVAL = 1.0
+_DIAL_REPLY_TIMEOUT = 0.75
+
+# Default CI-V address and LAN/WLAN Output Select setting (command 1A 05).
+_OUTPUT_SETTINGS = {
+    "IC-705": (0xA4, bytes.fromhex("01 14")),
+    "IC-905": (0xAC, bytes.fromhex("01 22")),
+    "IC-9700": (0xA2, bytes.fromhex("01 10")),
+    "IC-R8600": (0x96, bytes.fromhex("00 89")),
+}
 
 # The Icom network protocol streams RX audio at a fixed 48 kHz.
 ICOM_LAN_SAMPLE_RATE = 48000
@@ -336,6 +348,9 @@ class IcomLANStream(object):
         fft_input=None,
         modem=None,
         stats_callback=None,
+        desired_output=None,
+        output_prompt=None,
+        dial_changed=None,
     ):
         self.host = host
         self.port = port
@@ -351,6 +366,15 @@ class IcomLANStream(object):
         self.fft_input = fft_input
         self.modem = modem
         self.stats_callback = stats_callback
+
+        if desired_output is not None and (desired_output not in ("AF", "IF") or output_prompt is None):
+            raise ValueError("Checking AF/IF requires a target mode and a prompt callback.")
+        self.desired_output = desired_output
+        self.output_prompt = output_prompt
+        self.dial_changed = dial_changed
+        self._dial_hz = None
+        self.output_decision = None
+        self._check_state = "ready"
 
         self.listen_thread_running = True
 
@@ -429,6 +453,13 @@ class IcomLANStream(object):
         self._auth_ok = False
         self._radio_guid = None
         self._radio_name = None
+        self._dial_valid_until = 0.0
+        self._dial_deadline = 0.0
+        self._next_dial_poll = 0.0
+        self._civ_seq = 1  # Stream open uses inner sequence zero.
+        self._check_state = "initial"
+        self._wrote_output = False
+        self.output_decision = None
         self._civ_port = None
         self._audio_port = None
         self._conninfo_ok = False
@@ -486,8 +517,7 @@ class IcomLANStream(object):
         _civ_port = self._civ_port or (self.port + 1)
         _audio_port = self._audio_port or (self.port + 2)
 
-        # Open the CIV channel. We don't use CI-V data, but the radio expects
-        # this stream to be opened alongside the audio stream.
+        # Open the CI-V channel alongside the audio stream.
         self.civ.connect(self.host, _civ_port)
         self.civ.handshake()
         self.civ.send_idles = True
@@ -500,6 +530,11 @@ class IcomLANStream(object):
         self.audio.connect(self.host, _audio_port)
         self.audio.handshake()
 
+        if self.desired_output is None:
+            self._check_state = "ready"
+        else:
+            self._read_output()
+
         logging.info("Icom LAN - Audio stream started.")
         self._audio_last_data_time = time.time()
 
@@ -508,6 +543,11 @@ class IcomLANStream(object):
         # Main receive loop.
         while self.listen_thread_running:
             self._poll_once(0.1)
+
+            if self._check_state != "ready":
+                self._advance_output_check()
+            if self._check_state == "ready" and self._civ_address:
+                self._poll_dial()
 
             _now = time.time()
             for _chan in (self.control, self.civ, self.audio):
@@ -534,6 +574,8 @@ class IcomLANStream(object):
             pass
 
     def _close_channels(self):
+        self._set_dial(None)
+        self.output_decision = None
         for _chan in (self.audio, self.civ, self.control):
             if _chan:
                 _chan.close()
@@ -572,7 +614,126 @@ class IcomLANStream(object):
                     self._handle_control_packet(_r)
                 elif _chan is self.audio:
                     self._handle_audio_packet(_r)
-                # CIV data is ignored.
+                elif _chan is self.civ:
+                    self._handle_civ_packet(_r)
+
+    def _send_civ_command(self, command):
+        frame = b"\xfe\xfe" + bytes([self._civ_address, 0xe0]) + command + b"\xfd"
+        header = self.civ._header(21 + len(frame), 0, 0)
+        envelope = struct.pack("<BH", 0xc1, len(frame)) + struct.pack(">H", self._civ_seq)
+        self.civ.send_tracked(header + envelope + frame)
+        self._civ_seq = (self._civ_seq + 1) & 0xffff
+
+    def _send_output_command(self, value=b""):
+        self._send_civ_command(self._output_command + value)
+        self._check_deadline = time.monotonic() + 2.0
+
+    def _set_dial(self, hz):
+        if self._dial_hz != hz:
+            self._dial_hz = hz
+            if self.dial_changed:
+                self.dial_changed(self, hz)
+
+    def _poll_dial(self):
+        now = time.monotonic()
+        if self._dial_deadline and now >= self._dial_deadline:
+            self._set_dial(None)
+            self._dial_deadline = 0.0
+        if now >= self._next_dial_poll:
+            self._send_civ_command(b"\x03")
+            self._dial_deadline = now + _DIAL_REPLY_TIMEOUT
+            self._next_dial_poll = now + _DIAL_POLL_INTERVAL
+
+    def _dial_reply(self, data):
+        now = time.monotonic()
+        if now >= self._dial_deadline:
+            return
+        self._dial_deadline = 0.0
+        # CI-V sends pairs of decimal digits, least significant pair first.
+        # The IC-905 can send six bytes on its 10 GHz band.
+        digits = data[::-1].hex()
+        self._dial_valid_until = self._next_dial_poll + _DIAL_REPLY_TIMEOUT
+        self._set_dial(int(digits) if len(data) in (5, 6) and digits.isdigit() else None)
+
+    def packet_frequency_hz(self, frame):
+        """Snapshot the dial and this frame's tone estimate on the receive thread."""
+        if not self._dial_hz or time.monotonic() >= self._dial_valid_until:
+            return None
+        tones = [float(tone) for tone in frame.extended_stats.f_est if tone]
+        if not tones:
+            return self._dial_hz
+        centre = ICOM_LAN_IF_CENTRE if self.desired_output == "IF" else 0.0
+        return self._dial_hz + sum(tones) / len(tones) - centre
+
+    def _read_output(self):
+        setting = _OUTPUT_SETTINGS.get(self._radio_name.strip().upper())
+        if setting is None:
+            self._ask_output("unsupported")
+            return
+        default_address, register = setting
+        self._civ_address = self._civ_address or default_address
+        self._output_command = b"\x1a\x05" + register
+        self._check_state = "reading"
+        self._send_output_command()
+
+    def _ask_output(self, reason, actual=None):
+        self._check_state = "prompt"
+        self.output_decision = Queue()
+        self.output_prompt(self, self.output_decision, self._radio_name, reason, actual)
+
+    def _handle_civ_packet(self, packet):
+        if (len(packet) < 22 or packet[16] != 0xc1 or packet[4:6] != b"\0\0"
+                or int.from_bytes(packet[:4], "little") != len(packet)
+                or int.from_bytes(packet[17:19], "little") != len(packet) - 21):
+            return
+        prefix = b"\xfe\xfe" + bytes([0xe0, self._civ_address])
+        for frame in packet[21:].split(b"\xfd")[:-1]:
+            if not frame.startswith(prefix):
+                continue  # Ignore our own command echo and unrelated traffic.
+            payload = frame[4:]
+            if self._check_state == "ready":
+                if payload[:1] == b"\x03":
+                    self._dial_reply(payload[1:])
+                elif payload == b"\xfa" and self._dial_deadline:
+                    self._set_dial(None)
+                    self._dial_deadline = 0.0
+                continue
+            if self._check_state == "writing" and payload in (b"\xfb", b"\xfa"):
+                self._read_output()  # Verify even if the radio rejected the write.
+                return
+            if self._check_state != "reading" or payload[:-1] != self._output_command:
+                continue
+            if payload[-1] not in (0, 1):
+                continue
+            actual = ("AF", "IF")[payload[-1]]
+            if actual == self.desired_output:
+                self._check_state = "ready"
+                logging.info("Icom LAN - Verified %s output on %s.", actual, self._radio_name)
+            else:
+                self._ask_output("still_mismatch" if self._wrote_output else "mismatch", actual)
+            return
+
+    def _advance_output_check(self):
+        if self._check_state == "prompt":
+            try:
+                action = self.output_decision.get_nowait()
+            except Empty:
+                return
+            self.output_decision = None
+            if action == "change":
+                self._wrote_output = True
+                self._check_state = "writing"
+                self._send_output_command(bytes([int(self.desired_output == "IF")]))
+            elif action == "retry":
+                self._read_output()
+            elif action == "continue":
+                self._check_state = "ready"
+                logging.info("Icom LAN - Starting without AF/IF verification.")
+        elif time.monotonic() >= self._check_deadline:
+            if self._check_state == "writing":
+                self._read_output()  # A lost ACK does not tell us whether the write succeeded.
+            else:
+                self._ask_output("unverified_write" if self._wrote_output else "unverified")
 
     def _wait_for(self, predicate, timeout, description):
         """ Process packets until a condition is met, or timeout """
@@ -632,6 +793,7 @@ class IcomLANStream(object):
                 _name_field.split(b"\x00")[0].decode("ascii", errors="replace")
             )
             self._radio_name_raw = _name_field
+            self._civ_address = r[148]  # CI-V address in the first radio capability record.
 
         elif len(r) == 0x90 and _type == 0x90:
             # Stream request response.
@@ -725,7 +887,8 @@ class IcomLANStream(object):
         _payload_len = struct.unpack(">H", r[22:24])[0]
         _payload = r[24 : 24 + _payload_len] if _payload_len else r[24:]
 
-        self.handle_samples(_payload, len(_payload) // 2)
+        if self._check_state == "ready":
+            self.handle_samples(_payload, len(_payload) // 2)
 
 
 if __name__ == "__main__":

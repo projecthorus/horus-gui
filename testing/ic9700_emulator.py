@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 #
 #   Basic Icom IC-9700 network ('RS-BA1' protocol) emulator, for testing
-#   Horus-GUI's 'Icom IC-9700 Network (LAN)' audio source without a radio.
+#   Horus-GUI's 'Icom Network (LAN/WLAN)' audio source without a radio.
 #
 #   Implements the radio side of the protocol: connect handshakes, login,
 #   token exchange, stream negotiation, pings, and the RX audio stream,
@@ -14,7 +14,7 @@
 #     python testing/ic9700_emulator.py --wav testing/ic9700_sample.wav
 #
 #   Then in Horus-GUI:
-#     - Select the 'Icom IC-9700 Network (LAN)' audio device.
+#     - Select the 'Icom Network (LAN/WLAN)' audio device.
 #     - In the Radio tab, set the address to 127.0.0.1, port 50001. Any
 #       username/password is accepted, unless the emulator is started with
 #       --username / --password.
@@ -47,13 +47,27 @@ from horusgui.icomlan import _passcode, ICOM_LAN_SAMPLE_RATE
 AUDIO_SAMPLES_PER_PACKET = 480
 AUDIO_PACKET_INTERVAL = AUDIO_SAMPLES_PER_PACKET / ICOM_LAN_SAMPLE_RATE
 
-RADIO_NAME = b"IC-9700" + bytes(25)
+# Model-specific CI-V address and LAN/WLAN Output Select command.
+RADIOS = {
+    "IC-705": (0xa4, "1a 05 01 14"),
+    "IC-905": (0xac, "1a 05 01 22"),
+    "IC-9700": (0xa2, "1a 05 01 10"),
+    "IC-R8600": (0x96, "1a 05 00 89"),
+}
 RADIO_GUID = bytes(range(16))
 TOKEN = b"\x11\x22\x33\x44"
 
 
 class IcomEmulator(object):
-    def __init__(self, wav_file, control_port=50001, username=None, password=None):
+    def __init__(self, wav_file, control_port=50001, username=None, password=None,
+                 model="IC-9700", output="IF", dial_hz=434650000, move_dial=False):
+        self.move_dial = move_dial
+        self.base_dial_hz = dial_hz
+        self.dial_hz = dial_hz
+        self.model = model
+        self.civ_address, command = RADIOS[model]
+        self.output_command = bytes.fromhex(command)
+        self.output = output
         self.username = username
         self.password = password
 
@@ -95,6 +109,7 @@ class IcomEmulator(object):
         self.peers = {}          # channel name -> (addr, client sid)
         self.seq = {"control": 1, "civ": 1, "audio": 1}
         self.audio_streaming = False
+        self.civ_seq = 0
         self.audio_seq = 0
         self.audio_pos = 0
         self.next_audio_time = None
@@ -147,6 +162,9 @@ class IcomEmulator(object):
                 logging.info("Audio channel up - starting stream.")
                 self.audio_streaming = True
                 self.audio_pos = 0
+                if self.move_dial:
+                    self.dial_hz = self.base_dial_hz
+                    self.next_dial_move = time.monotonic() + 10
                 self.next_audio_time = time.monotonic() + 0.1
                 self.next_ping_time = time.monotonic() + 1.0
             return
@@ -200,7 +218,37 @@ class IcomEmulator(object):
             # CIV stream open/close - accept silently.
             return
 
+        if name == "civ" and len(r) > 21 and r[16] == 0xc1:
+            self.handle_civ(sock, r)
+            return
+
         logging.debug(f"Unhandled packet on {name}: {r.hex()}")
+
+    def handle_civ(self, sock, packet):
+        frame = packet[21:]
+        if (struct.unpack_from("<H", packet, 17)[0] != len(frame)
+                or len(frame) < 6 or frame[:3] != bytes([0xfe, 0xfe, self.civ_address])
+                or frame[-1] != 0xfd):
+            return
+        cmd = frame[4:-1]
+        if cmd == b"\x03":
+            if self.dial_hz == 0:
+                return  # Simulate a CAT timeout while continuing to stream audio.
+            digits = 12 if self.dial_hz >= 10_000_000_000 else 10
+            payload = cmd + bytes.fromhex(f"{self.dial_hz:0{digits}d}")[::-1]
+        elif cmd == self.output_command:
+            payload = cmd + bytes([int(self.output == "IF")])
+        elif cmd[:-1] == self.output_command and cmd[-1] in (0, 1):
+            self.output = ("AF", "IF")[cmd[-1]]
+            logging.info("LAN/WLAN output changed to %s.", self.output)
+            payload = b"\xfb"
+        else:
+            payload = b"\xfa"
+        reply = b"\xfe\xfe" + bytes([frame[3], self.civ_address]) + payload + b"\xfd"
+        header = self.header("civ", 21 + len(reply), 0, 0)
+        envelope = struct.pack("<BH", 0xc1, len(reply)) + struct.pack(">H", self.civ_seq)
+        self.civ_seq = (self.civ_seq + 1) & 0xffff
+        self.send_tracked(sock, "civ", header + envelope + reply)
 
     def handle_login(self, sock, name, r):
         _user_ok = self.username is None or r[64:80] == _passcode(self.username)
@@ -221,7 +269,8 @@ class IcomEmulator(object):
             _c[16:20] = b"\x00\x00\x00\x98"
             _c[64:66] = struct.pack("<H", 1)   # number of radios
             _c[66:82] = RADIO_GUID
-            _c[82:114] = RADIO_NAME
+            _c[82:114] = self.model.encode("ascii").ljust(32, b"\0")
+            _c[148] = self.civ_address
             self.send_tracked(sock, name, bytes(_c))
         else:
             logging.warning("Login rejected - incorrect username/password.")
@@ -298,6 +347,11 @@ class IcomEmulator(object):
 
             _now = time.monotonic()
             if self.audio_streaming:
+                if self.move_dial and _now >= self.next_dial_move:
+                    self.dial_hz = (self.base_dial_hz + 1000 if self.dial_hz == self.base_dial_hz
+                                    else self.base_dial_hz)
+                    logging.info("Simulated dial change: %.6f MHz", self.dial_hz / 1e6)
+                    self.next_dial_move = _now + 10
                 # Send any audio packets that are due. Catch up if we're
                 # behind, but don't build up an unbounded backlog.
                 _sent = 0
@@ -324,10 +378,22 @@ def main():
         help="16-bit mono 48 kHz WAV file to stream (default: ic9700_sample.wav)",
     )
     parser.add_argument("--port", type=int, default=50001, help="Control port (audio/civ = +1/+2)")
+    parser.add_argument("--model", choices=RADIOS, default="IC-9700")
+    parser.add_argument("--output", choices=("AF", "IF"), default="IF",
+                        help="Initial emulated output setting (WAV samples are played as supplied)")
+    parser.add_argument("--move-dial", action="store_true",
+                        help="Alternate the reported dial by 1 kHz every 10 seconds during playback")
+    parser.add_argument("--dial-hz", type=int, default=434650000,
+                        help="Dial frequency in Hz (0 simulates no CAT frequency reply)")
     parser.add_argument("--username", default=None, help="Require this username (default: accept any)")
     parser.add_argument("--password", default=None, help="Require this password (default: accept any)")
     parser.add_argument("-v", "--verbose", action="store_true")
     args = parser.parse_args()
+    if not 0 <= args.dial_hz < 10**12:
+        parser.error("--dial-hz must be between 0 and 999999999999")
+
+    if args.move_dial and not 0 < args.dial_hz < 10**12 - 1000:
+        parser.error("--move-dial requires a nonzero dial with room for a 1 kHz step")
 
     logging.basicConfig(
         format="%(asctime)s %(levelname)s: %(message)s",
@@ -339,6 +405,10 @@ def main():
         control_port=args.port,
         username=args.username,
         password=args.password,
+        model=args.model,
+        output=args.output,
+        dial_hz=args.dial_hz,
+        move_dial=args.move_dial,
     )
     try:
         emulator.run()
