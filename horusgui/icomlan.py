@@ -9,6 +9,7 @@
 #   - wfview (https://gitlab.com/eliggett/wfview) - GPLv3
 #   - kappanhang (https://github.com/nonoo/kappanhang) - MIT
 #
+import errno
 import logging
 from queue import Empty, Queue
 import random
@@ -27,6 +28,12 @@ ICOM_WIDE_IF_LABEL = "IF (24 kHz Span)"
 
 _DIAL_POLL_INTERVAL = 1.0
 _DIAL_REPLY_TIMEOUT = 0.75
+_CIV_RECOVERY_INTERVAL = 15.0
+_OUTPUT_RETRY_INTERVAL = 15.0
+_SESSION_RESUME_TIMEOUT = 30.0
+_LINK_ERRORS = {errno.EADDRNOTAVAIL, errno.ENETDOWN, errno.ENETUNREACH, errno.EHOSTUNREACH}
+if hasattr(errno, "EHOSTDOWN"):
+    _LINK_ERRORS.add(errno.EHOSTDOWN)
 
 # Default CI-V address and LAN/WLAN Output Select setting (command 1A 05).
 _OUTPUT_SETTINGS = {
@@ -372,6 +379,7 @@ class IcomLANStream(object):
         self.desired_output = desired_output
         self.output_prompt = output_prompt
         self.dial_changed = dial_changed
+        self._has_streamed = False
         self._dial_hz = None
         self.output_decision = None
         self._check_state = "ready"
@@ -403,6 +411,7 @@ class IcomLANStream(object):
                 except Exception as e:
                     logging.error(f"Icom LAN - {str(e)}")
 
+                self._disconnect_session()
                 self._close_channels()
 
                 if self.listen_thread_running:
@@ -456,7 +465,12 @@ class IcomLANStream(object):
         self._dial_valid_until = 0.0
         self._dial_deadline = 0.0
         self._next_dial_poll = 0.0
-        self._civ_seq = 1  # Stream open uses inner sequence zero.
+        self._output_command = None
+        self._civ_seq = 0
+        self._silent_dial_polls = 0
+        self._next_civ_recovery = 0.0
+        self._retry_output_at = float("inf")
+        self._background_check = self._has_streamed
         self._check_state = "initial"
         self._wrote_output = False
         self.output_decision = None
@@ -519,12 +533,17 @@ class IcomLANStream(object):
 
         # Open the CI-V channel alongside the audio stream.
         self.civ.connect(self.host, _civ_port)
-        self.civ.handshake()
-        self.civ.send_idles = True
-        # CIV stream 'open' packet.
-        self.civ.send_tracked(
-            self.civ._header(0x16, 0x00, 0) + bytes([0xC0, 0x01, 0x00, 0x00, 0x00, 0x05])
-        )
+        self.civ.sock.setblocking(False)
+        self._civ_probe = 3
+        self._probe_due = 0.0
+        # Give CI-V its usual head start, but let audio come up independently.
+        end = time.monotonic() + 1.0
+        while self.listen_thread_running and self._civ_probe and time.monotonic() < end:
+            self._service_civ()
+            self._poll_once(0.05)
+
+        if not self.listen_thread_running:
+            return
 
         # Open the audio channel.
         self.audio.connect(self.host, _audio_port)
@@ -533,45 +552,91 @@ class IcomLANStream(object):
         if self.desired_output is None:
             self._check_state = "ready"
         else:
-            self._read_output()
+            try:
+                self._read_output()
+            except OSError as exc:
+                self._recover_civ(str(exc))
 
         logging.info("Icom LAN - Audio stream started.")
         self._audio_last_data_time = time.time()
 
         _last_token_renewal = time.time()
 
-        # Main receive loop.
+        # Only retain sockets after this session has actually delivered audio.
         while self.listen_thread_running:
-            self._poll_once(0.1)
+            try:
+                self._poll_once(0.1)
+                self._service_civ()
+                for channel in (self.control, self.audio):
+                    channel.periodic()
+                now = time.time()
+                if now - _last_token_renewal > 60.0:
+                    self._send_token(0x05)
+                    _last_token_renewal = now
+            except OSError as exc:
+                if exc.errno not in _LINK_ERRORS or self._audio_last_seq is None:
+                    raise
+                reason = str(exc)
+            else:
+                if now - self._audio_last_data_time <= 10.0:
+                    continue
+                reason = "No audio received for 10 seconds."
+                if self._audio_last_seq is None:
+                    raise IOError(reason)
 
-            if self._check_state != "ready":
-                self._advance_output_check()
-            if self._check_state == "ready" and self._civ_address:
-                self._poll_dial()
+            self._resume_session(reason)
+            _last_token_renewal = time.time()
 
-            _now = time.time()
-            for _chan in (self.control, self.civ, self.audio):
-                _chan.periodic()
+    def _resume_session(self, reason):
+        # The IC-905 may still be sending to these exact ports when Wi-Fi returns.
+        logging.warning(f"Icom LAN - Keeping original sockets open for recovery: {reason}")
+        deadline = time.monotonic() + _SESSION_RESUME_TIMEOUT
+        previous_audio = self._audio_last_data_time
+        self._auth_ok = False
+        self._dial_deadline = self._dial_valid_until = 0.0
+        self._set_dial(None)
+        next_probe = 0.0
 
-            # Renew our token periodically, otherwise the radio will
-            # eventually drop the connection.
-            if _now - _last_token_renewal > 60.0:
-                self._send_token(0x05)
-                _last_token_renewal = _now
+        while self.listen_thread_running:
+            now = time.monotonic()
+            if now >= deadline:
+                # Caller releases the original login using the original sockets.
+                raise IOError("Original session did not resume. Reconnecting with a fresh login.")
+            try:
+                self._poll_once(0.1)
+                if self._auth_ok:
+                    if (self._audio_last_data_time != previous_audio
+                            and time.time() - self._audio_last_data_time < 1.0):
+                        logging.info("Icom LAN - Resumed audio on the original sockets.")
+                        if self._check_state == "ready" and self._output_command:
+                            self._retry_output_at = 0.0  # Verify AF/IF in the background.
+                        self._next_dial_poll = 0.0
+                        return
+                    # Control is back. Give audio a short chance to follow.
+                    deadline = min(deadline, now + 3.0)
+                elif now >= next_probe:
+                    next_probe = now + 1.0
+                    self._send_token(0x05)  # Renew this login, using its existing token.
+                    self.audio.send_ping()
+            except OSError as exc:
+                if exc.errno not in _LINK_ERRORS:
+                    raise
+                time.sleep(0.1)  # A disconnected interface can fail immediately.
 
-            if _now - self._audio_last_data_time > 10.0:
-                raise IOError("No audio received for 10 seconds.")
-
-        # Graceful shutdown.
-        logging.info("Icom LAN - Disconnecting.")
-        try:
-            self._send_token(0x01)
-            time.sleep(0.2)
-            self.audio.send_disconnect()
-            self.civ.send_disconnect()
-            self.control.send_disconnect()
-        except:
-            pass
+    def _disconnect_session(self):
+        # Release the old login on a watchdog reconnect just as on manual Stop.
+        if self.control and self.control.connected and self._auth_id:
+            try:
+                self._send_token(0x01)
+                time.sleep(0.2)
+            except OSError:
+                pass
+        for channel in (self.audio, self.civ, self.control):
+            if channel and channel.connected:
+                try:
+                    channel.send_disconnect()
+                except OSError:
+                    pass
 
     def _close_channels(self):
         self._set_dial(None)
@@ -600,22 +665,94 @@ class IcomLANStream(object):
         for _sock in _readable:
             _chan = _socks[_sock]
             # Read all packets currently queued on this socket.
-            while True:
+            while self.listen_thread_running:
                 try:
                     _r = _sock.recv(4096)
                 except (BlockingIOError, InterruptedError):
                     break
-                except ConnectionResetError:
+                except OSError as exc:
+                    if _chan is self.civ:
+                        self._recover_civ(str(exc))
+                        break
+                    if not isinstance(exc, ConnectionResetError):
+                        raise
                     # Windows raises this on ICMP port-unreachable.
                     raise IOError(f"Connection refused on {_chan.name} port.")
+                if _chan is self.civ:
+                    try:
+                        if self._civ_probe:
+                            self._handle_civ_probe(_r)
+                        elif not _chan.handle_common(_r):
+                            self._handle_civ_packet(_r)
+                    except OSError as exc:
+                        self._recover_civ(str(exc))
+                        break
+                    continue
                 if _chan.handle_common(_r):
                     continue
                 if _chan is self.control:
                     self._handle_control_packet(_r)
                 elif _chan is self.audio:
                     self._handle_audio_packet(_r)
-                elif _chan is self.civ:
-                    self._handle_civ_packet(_r)
+
+    def _recover_civ(self, reason):
+        if not self._civ_probe:
+            logging.warning("Icom LAN - Reopening CI-V (%s).", reason)
+        self._set_dial(None)
+        self._dial_deadline = 0.0
+        self._silent_dial_polls = 0
+        self._civ_probe = 3
+        self.civ.remote_sid = 0
+        self._probe_due = time.monotonic() + 0.5
+        self._next_civ_recovery = time.monotonic() + _CIV_RECOVERY_INTERVAL
+
+    def _service_civ(self):
+        now = time.monotonic()
+        try:
+            if self._civ_probe:
+                if now >= self._probe_due:
+                    # Restart discovery if a peer vanished after replying to pkt3.
+                    if self._civ_probe == 6 and now >= self._ready_probe_until:
+                        self._civ_probe = 3
+                        self.civ.remote_sid = 0
+                    seq = 1 if self._civ_probe == 6 else 0
+                    self.civ.send(self.civ._header(16, self._civ_probe, seq))
+                    self._probe_due = now + 1.0
+            else:
+                self.civ.periodic()
+
+            if self._check_state in ("reading", "writing", "prompt"):
+                self._advance_output_check()
+            if self._civ_probe:
+                return
+            if self._check_state == "ready" and now >= self._retry_output_at:
+                self._background_check = True
+                self._read_output()
+            if self._can_decode() and self._civ_address:
+                self._poll_dial()
+        except OSError as exc:
+            self._recover_civ(str(exc))
+
+    def _handle_civ_probe(self, packet):
+        if len(packet) != 16:
+            return
+        kind = int.from_bytes(packet[4:6], "little")
+        if self._civ_probe == 3 and kind == 4:
+            self.civ.remote_sid = int.from_bytes(packet[8:12], "big")
+            self._civ_probe = 6
+            self._probe_due = 0.0
+            self._ready_probe_until = time.monotonic() + 3.0
+        elif self._civ_probe == 6 and kind == 6:
+            envelope = b"\xc0\x01\x00" + struct.pack(">H", self._civ_seq) + b"\x05"
+            self.civ.send_tracked(self.civ._header(22, 0, 0) + envelope)
+            self._civ_seq = (self._civ_seq + 1) & 0xffff
+            self._civ_probe = 0
+            self.civ.send_idles = True
+            logging.info("Icom LAN - CI-V stream opened.")
+            if self._check_state == "reading":
+                self._send_output_command()
+            elif self._check_state == "ready" and self._output_command:
+                self._retry_output_at = 0.0
 
     def _send_civ_command(self, command):
         frame = b"\xfe\xfe" + bytes([self._civ_address, 0xe0]) + command + b"\xfd"
@@ -625,8 +762,9 @@ class IcomLANStream(object):
         self._civ_seq = (self._civ_seq + 1) & 0xffff
 
     def _send_output_command(self, value=b""):
-        self._send_civ_command(self._output_command + value)
         self._check_deadline = time.monotonic() + 2.0
+        if not self._civ_probe:
+            self._send_civ_command(self._output_command + value)
 
     def _set_dial(self, hz):
         if self._dial_hz != hz:
@@ -639,6 +777,10 @@ class IcomLANStream(object):
         if self._dial_deadline and now >= self._dial_deadline:
             self._set_dial(None)
             self._dial_deadline = 0.0
+            self._silent_dial_polls += 1
+            if self._silent_dial_polls >= 3 and now >= self._next_civ_recovery:
+                self._recover_civ("dial read timed out repeatedly")
+                return
         if now >= self._next_dial_poll:
             self._send_civ_command(b"\x03")
             self._dial_deadline = now + _DIAL_REPLY_TIMEOUT
@@ -649,6 +791,7 @@ class IcomLANStream(object):
         if now >= self._dial_deadline:
             return
         self._dial_deadline = 0.0
+        self._silent_dial_polls = 0
         # CI-V sends pairs of decimal digits, least significant pair first.
         # The IC-905 can send six bytes on its 10 GHz band.
         digits = data[::-1].hex()
@@ -666,9 +809,13 @@ class IcomLANStream(object):
         return self._dial_hz + sum(tones) / len(tones) - centre
 
     def _read_output(self):
+        self._retry_output_at = float("inf")
         setting = _OUTPUT_SETTINGS.get(self._radio_name.strip().upper())
         if setting is None:
-            self._ask_output("unsupported")
+            if self._background_check:
+                self._check_state = "ready"
+            else:
+                self._ask_output("unsupported")
             return
         default_address, register = setting
         self._civ_address = self._civ_address or default_address
@@ -677,6 +824,7 @@ class IcomLANStream(object):
         self._send_output_command()
 
     def _ask_output(self, reason, actual=None):
+        self._background_check = False
         self._check_state = "prompt"
         self.output_decision = Queue()
         self.output_prompt(self, self.output_decision, self._radio_name, reason, actual)
@@ -691,10 +839,12 @@ class IcomLANStream(object):
             if not frame.startswith(prefix):
                 continue  # Ignore our own command echo and unrelated traffic.
             payload = frame[4:]
+            if payload[:1] == b"\x03" and self._can_decode():
+                self._dial_reply(payload[1:])
+                continue
             if self._check_state == "ready":
-                if payload[:1] == b"\x03":
-                    self._dial_reply(payload[1:])
-                elif payload == b"\xfa" and self._dial_deadline:
+                if payload == b"\xfa" and self._dial_deadline:
+                    self._silent_dial_polls = 0
                     self._set_dial(None)
                     self._dial_deadline = 0.0
                 continue
@@ -707,6 +857,7 @@ class IcomLANStream(object):
                 continue
             actual = ("AF", "IF")[payload[-1]]
             if actual == self.desired_output:
+                self._wrote_output = False
                 self._check_state = "ready"
                 logging.info("Icom LAN - Verified %s output on %s.", actual, self._radio_name)
             else:
@@ -732,6 +883,10 @@ class IcomLANStream(object):
         elif time.monotonic() >= self._check_deadline:
             if self._check_state == "writing":
                 self._read_output()  # A lost ACK does not tell us whether the write succeeded.
+            elif self._background_check:
+                logging.warning("Icom LAN - AF/IF verification timed out. Continuing decoding and retrying CI-V.")
+                self._check_state = "ready"
+                self._retry_output_at = time.monotonic() + _OUTPUT_RETRY_INTERVAL
             else:
                 self._ask_output("unverified_write" if self._wrote_output else "unverified")
 
@@ -793,7 +948,8 @@ class IcomLANStream(object):
                 _name_field.split(b"\x00")[0].decode("ascii", errors="replace")
             )
             self._radio_name_raw = _name_field
-            self._civ_address = r[148]  # CI-V address in the first radio capability record.
+            default_address, _ = _OUTPUT_SETTINGS.get(self._radio_name.strip().upper(), (0, None))
+            self._civ_address = r[148] or default_address
 
         elif len(r) == 0x90 and _type == 0x90:
             # Stream request response.
@@ -857,6 +1013,9 @@ class IcomLANStream(object):
     #
     # Audio channel packets
     #
+    def _can_decode(self):
+        return self._check_state == "ready" or (self._background_check and self._check_state == "reading")
+
     def _handle_audio_packet(self, r):
         # Audio data packets have their total length in the first 4 bytes,
         # a packet type of 0, and the PCM payload starting at byte 24.
@@ -865,8 +1024,6 @@ class IcomLANStream(object):
         _len, _type, _seq = struct.unpack("<IHH", r[0:8])
         if _len != len(r) or _type != 0x00:
             return
-
-        self._audio_last_data_time = time.time()
 
         # Basic sequence number tracking - drop duplicates and stale packets,
         # log any packet loss. (No retransmit requests / re-ordering buffer,
@@ -883,11 +1040,13 @@ class IcomLANStream(object):
                     f" ({self._audio_lost_packets} total)."
                 )
         self._audio_last_seq = _seq
+        self._audio_last_data_time = time.time()
 
         _payload_len = struct.unpack(">H", r[22:24])[0]
         _payload = r[24 : 24 + _payload_len] if _payload_len else r[24:]
 
-        if self._check_state == "ready":
+        if self._can_decode():
+            self._has_streamed = True
             self.handle_samples(_payload, len(_payload) // 2)
 
 
