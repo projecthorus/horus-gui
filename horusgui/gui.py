@@ -31,6 +31,7 @@ from .audio import *
 from .udpaudio import *
 from .icomlan import IcomLANStream, ICOM_LAN_DEVICE_NAME, ICOM_LAN_IF_CENTRE, ICOM_LAN_SAMPLE_RATE, ICOM_WIDE_IF_LABEL
 from .fft import *
+from .macos_power import MacIdleSleepAssertion
 from .modem import *
 from .config import *
 from .utils import position_info
@@ -149,6 +150,7 @@ class MainWindow(QMainWindow):
 
         # Global running indicator
         self.running = False
+        self.idle_sleep_assertion = MacIdleSleepAssertion()
 
         # Decoded packet signal
         self.new_packet_signal = WorkerSignals()
@@ -943,6 +945,7 @@ class MainWindow(QMainWindow):
 
     def cleanup(self):
         self.running = False
+        self.idle_sleep_assertion.release()
 
         # Persist current settings on exit
         try:
@@ -1723,6 +1726,7 @@ class MainWindow(QMainWindow):
 
             self.widgets["startDecodeButton"].setText("Stop")
             self.running = True
+            self.idle_sleep_assertion.acquire()
             logging.info("Started Audio Processing.")
 
             # Start thread to update the last packet age
@@ -1743,6 +1747,7 @@ class MainWindow(QMainWindow):
             self.widgets["horusMaskSpacingEntry"].setEnabled(False) # This should really be editable while running
 
         else:
+            self.idle_sleep_assertion.release()
             try:
                 self.audio_stream.stop()
             except Exception as e:
