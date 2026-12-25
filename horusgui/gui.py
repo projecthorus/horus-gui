@@ -267,7 +267,6 @@ class MainWindow(QMainWindow):
         self.widgets["sondehubUploadLabel"] = QLabel("<b>Enable SondeHub Upload:</b>")
         self.widgets["sondehubUploadSelector"] = QCheckBox()
         self.widgets["sondehubUploadSelector"].setChecked(True)
-        self.widgets["sondehubUploadSelector"].clicked.connect(self.habitat_inhibit)
         self.widgets["userCallLabel"] = QLabel("<b>Callsign:</b>")
         self.widgets["userCallEntry"] = QLineEdit("N0CALL")
         self.widgets["userCallEntry"].setMaxLength(20)
@@ -303,8 +302,7 @@ class MainWindow(QMainWindow):
         self.widgets["habitatUploadPosition"].setToolTip(
             "Manually re-upload your station information to SondeHub-Amateur.\n"\
         )
-        # Connect the 'Re-upload Position' button to the above function.
-        self.widgets["habitatUploadPosition"].clicked.connect(self.habitat_position_reupload)
+        self.widgets["habitatUploadPosition"].clicked.connect(self.reupload_sondehub_station_info)
         self.widgets["dialFreqLabel"] = QLabel("<b>Radio Dial Freq (MHz):</b>")
         self.widgets["dialFreqEntry"] = QLineEdit("")
         self.widgets["dialFreqEntry"].setToolTip(
@@ -908,23 +906,10 @@ class MainWindow(QMainWindow):
             read_config(self.widgets)
 
 
-        try:
-            if float(self.widgets["userLatEntry"].text()) == 0.0 and float(self.widgets["userLonEntry"].text()) == 0.0:
-                _sondehub_user_pos = None
-            else:
-                _sondehub_user_pos = [float(self.widgets["userLatEntry"].text()), float(self.widgets["userLonEntry"].text()), 0.0]
-        except:
-            _sondehub_user_pos = None
-
-        self.sondehub_uploader = SondehubAmateurUploader(
-            upload_rate = 2,
-            user_callsign = self.widgets["userCallEntry"].text(),
-            user_position = _sondehub_user_pos,
-            user_radio = "Horus-GUI v" + __version__ + " " + self.widgets["userRadioEntry"].text(),
-            user_antenna = self.widgets["userAntennaEntry"].text(),
-            software_name = "Horus-GUI",
-            software_version = __version__,
-        )
+        # Apply the upload setting only after the saved callsign and station location are available.
+        upload_selector = self.widgets["sondehubUploadSelector"]
+        upload_selector.toggled.connect(self.set_sondehub_upload_enabled)
+        self.set_sondehub_upload_enabled(upload_selector.isChecked())
 
         self.telemetry_logger = TelemetryLogger(
             log_directory = self.widgets["loggingPathEntry"].text(),
@@ -970,10 +955,8 @@ class MainWindow(QMainWindow):
         except Exception as e:
             pass
 
-        try:
+        if self.sondehub_uploader is not None:
             self.sondehub_uploader.close()
-        except:
-            pass
 
         if self.rotator:
             try:
@@ -1061,46 +1044,76 @@ class MainWindow(QMainWindow):
 
 
     # Handlers for various checkboxes and push-buttons
-    def habitat_position_reupload(self, dummy_arg, upload=True):
-        """ 
-        Trigger a re-upload of user position information 
-        Note that this requires a dummy argument, as the Qt 
-        'connect' callback supplies an argument which we don't want.
-        """
-        self.sondehub_uploader.user_callsign = self.widgets["userCallEntry"].text()
-        self.sondehub_uploader.user_radio = "Horus-GUI v" + __version__ + " " + self.widgets["userRadioEntry"].text()
-        self.sondehub_uploader.user_antenna = self.widgets["userAntennaEntry"].text()
-        try:
-            if float(self.widgets["userLatEntry"].text()) == 0.0 and float(self.widgets["userLonEntry"].text()) == 0.0:
-                self.sondehub_uploader.user_position = None
-            else:
-                self.sondehub_uploader.user_position = [
-                    float(self.widgets["userLatEntry"].text()), 
-                    float(self.widgets["userLonEntry"].text()), 
-                    float(self.widgets["userAltEntry"].text())]
-        except Exception as e:
-            logging.error(f"Error parsing station location - {str(e)}")
-            self.sondehub_uploader.user_position = None
+    def set_sondehub_upload_enabled(self, enabled):
+        self.widgets["habitatUploadPosition"].setEnabled(enabled)
+        self.widgets["sondehubPositionNotesLabel"].clear()
+        if enabled:
+            callsign = self.validated_sondehub_callsign(warn=self.running)
+            if callsign:
+                self.apply_sondehub_station_info(callsign)
+            elif self.running:
+                self.widgets["sondehubUploadSelector"].setChecked(False)
+        elif self.sondehub_uploader is not None:
+            # close() takes effect on the next queue iteration. The current batch
+            # may still have HTTP retries or a station report pending.
+            self.sondehub_uploader.upload_retries = 0
+            self.sondehub_uploader.last_user_position_upload = time.time()
+            self.sondehub_uploader.close()
+            self.sondehub_uploader = None
 
-        if upload:
-            self.sondehub_uploader.last_user_position_upload = 0
-            self.widgets["sondehubPositionNotesLabel"].setText("")
+
+    def validated_sondehub_callsign(self, *, warn=True):
+        callsign = self.widgets["userCallEntry"].text().strip()
+        if callsign and callsign.upper() != "N0CALL":
+            return callsign
+        if warn:
+            QMessageBox.warning(self, "Uploader Callsign Invalid",
+                                "Enter a callsign or station identifier to upload to SondeHub, "
+                                "or uncheck Enable SondeHub Upload to decode locally.")
+        return None
+
+
+    def reupload_sondehub_station_info(self):
+        callsign = self.validated_sondehub_callsign()
+        if callsign:
+            self.apply_sondehub_station_info(callsign)
+
+
+    def apply_sondehub_station_info(self, callsign):
+        """Start the uploader with these details, or update the running uploader."""
+        position = None
+        try:
+            lat = float(self.widgets["userLatEntry"].text())
+            lon = float(self.widgets["userLonEntry"].text())
+            if lat != 0.0 or lon != 0.0:
+                position = [lat, lon, float(self.widgets["userAltEntry"].text())]
+        except ValueError as e:
+            logging.error(f"Error parsing station location - {e}")
+
+        radio = "Horus-GUI v" + __version__ + " " + self.widgets["userRadioEntry"].text()
+        antenna = self.widgets["userAntennaEntry"].text()
+        uploader = self.sondehub_uploader
+        if uploader is None:
+            # Construction starts the library's background telemetry and station uploads.
+            self.sondehub_uploader = SondehubAmateurUploader(
+                upload_rate=2, user_callsign=callsign, user_position=position,
+                user_radio=radio, user_antenna=antenna,
+                software_name="Horus-GUI", software_version=__version__,
+            )
+        else:
+            uploader.user_callsign = callsign
+            uploader.user_radio = radio
+            uploader.user_antenna = antenna
+            uploader.user_position = position
+            uploader.last_user_position_upload = 0
             logging.info("Triggered user position re-upload.")
 
+        self.widgets["sondehubPositionNotesLabel"].clear()
 
-    # Update uploader info as soon as it's edited, to ensure we upload with the latest user callsign
+
     def update_uploader_details(self):
-        """
-        Wrapper function for position re-upload, called when the user callsign entry is changed.
-        """
-        #habitat_position_reupload("unused arg",upload=False)
-        self.widgets["sondehubPositionNotesLabel"].setText("<center><b>Station Info out of date - click Re-Upload!</b></center>")
-
-
-    def habitat_inhibit(self):
-        """ Update the Habitat inhibit flag """
-        self.sondehub_uploader.inhibit = not self.widgets["sondehubUploadSelector"].isChecked()
-        logging.debug(f"Updated Sondebub Inhibit state: {self.sondehub_uploader.inhibit}")
+        if self.widgets["sondehubUploadSelector"].isChecked():
+            self.widgets["sondehubPositionNotesLabel"].setText("<center><b>Station Info out of date - click Re-Upload!</b></center>")
 
 
     def configure_spectrum(self):
@@ -1340,11 +1353,8 @@ class MainWindow(QMainWindow):
                     self.widgets["latestDecodedSentenceData"].setText(f"{_packet}")
                     self.last_packet_time = time.time()
 
-                    # Upload the string to Sondehub Amateur
-                    if self.widgets["userCallEntry"].text() == "N0CALL":
-                        logging.warning("Uploader callsign is set as N0CALL. Please change this, otherwise telemetry data may be discarded!")
-                    
-                    self.sondehub_uploader.add(_decoded)
+                    if self.sondehub_uploader is not None:
+                        self.sondehub_uploader.add(_decoded)
 
                 except Exception as e:
                     if "CRC Failure" in str(e) and self.widgets["inhibitCRCSelector"].isChecked():
@@ -1368,11 +1378,8 @@ class MainWindow(QMainWindow):
                     self.widgets["latestRawSentenceData"].setText(f"{_packet} ({_snr:.1f} dB SNR)")
                     self.widgets["latestDecodedSentenceData"].setText(_decoded['ukhas_str'])
                     self.last_packet_time = time.time()
-                    # Upload the string to Sondehub Amateur
-                    if self.widgets["userCallEntry"].text() == "N0CALL":
-                        logging.warning("Uploader callsign is set as N0CALL. Please change this, otherwise telemetry data may be discarded!")
-
-                    self.sondehub_uploader.add(_decoded)
+                    if self.sondehub_uploader is not None:
+                        self.sondehub_uploader.add(_decoded)
                 except Exception as e:
                     if "CRC Failure" in str(e) and self.widgets["inhibitCRCSelector"].isChecked():
                         pass
@@ -1563,17 +1570,13 @@ class MainWindow(QMainWindow):
         global args
 
         if not self.running:
-            # Reset last packet time
+            if self.widgets["sondehubUploadSelector"].isChecked():
+                callsign = self.validated_sondehub_callsign()
+                if not callsign:
+                    return
+                if self.sondehub_uploader is None:
+                    self.apply_sondehub_station_info(callsign)
 
-            if self.widgets["userCallEntry"].text() == "N0CALL":
-                # We don't allow the decoder to start if the callsign is still at the default.
-                _error_msgbox = QMessageBox()
-                _error_msgbox.setWindowTitle("Uploader Callsign Invalid")
-                _error_msgbox.setText("Please change your SondeHub uploader callsign before starting!")
-                _error_msgbox.exec()
-
-                return
-            
             self.last_packet_time = None
             self.widgets['latestDecodedAgeData'].setText("No packet yet!")
             # Grab settings off widgets
@@ -1632,9 +1635,6 @@ class MainWindow(QMainWindow):
             
             for column in range(0,9):
                 self.widgets[f"latestTelem{column}Value"].setText(f"---")
-
-            # Ensure the SondeHub upload is set correctly.
-            self.sondehub_uploader.inhibit = not self.widgets["sondehubUploadSelector"].isChecked()
 
             # Init FFT Processor
             NFFT = 2 ** 13
